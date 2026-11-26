@@ -18,7 +18,14 @@ CONTEXT_GRAPH_FILENAME = "context_graph.bin"
 SERVE_SCORES_FILENAME = "serve_scores.bin"
 SCORER_FILENAME = "scorer.json"
 
-_VERSION = 2
+# v3 (0.2.0): Unicode tokenizer. Indexes from earlier versions are not loadable; rebuild them.
+_VERSION = 3
+TOKENIZER_NAME = "unicode_v1"
+
+
+class IncompatibleIndexError(ValueError):
+    """A saved index was written by an incompatible version and must be rebuilt."""
+
 
 _VOCAB_HEADER = struct.Struct("<4sHII")
 _VOCAB_RECORD = struct.Struct("<QIIIHH")
@@ -28,9 +35,7 @@ _TOKEN_POSTING_RECORD = struct.Struct("<II")
 _PHRASE_HEADER = struct.Struct("<4sHII")
 _PHRASE_ENTRY_HEADER = struct.Struct("<HHHH")
 _CONTEXT_HEADER = struct.Struct("<4sHII")
-_CONTEXT_GRAPH_VERSION = 3
 _CONTEXT_MAX_KEY_TOKENS = 6
-_CONTEXT_NODE_RECORD_V2 = struct.Struct("<B3xIIIQ")
 _CONTEXT_NODE_RECORD = struct.Struct("<B3xIIIIIIQ")
 _CONTEXT_EDGE_HEADER = struct.Struct("<H2x")
 _CONTEXT_EDGE_RECORD = struct.Struct("<BBHII")
@@ -40,7 +45,7 @@ def build_manifest(*, config: dict[str, Any], metadata: dict[str, Any]) -> dict[
     return {
         "format_version": _VERSION,
         "artifact_type": "autocomplete_index",
-        "tokenizer": "rule_tokenizer_v2",
+        "tokenizer": TOKENIZER_NAME,
         "config": config,
         "score_version": "serve_v2",
         "files": {
@@ -89,8 +94,10 @@ def _validate_manifest_object(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise ValueError("Invalid manifest: expected an object.")
     if manifest.get("format_version") != _VERSION:
-        raise ValueError(
-            f"Unsupported artifact version: {manifest.get('format_version')!r}. Expected {_VERSION}."
+        raise IncompatibleIndexError(
+            f"Unsupported artifact version: {manifest.get('format_version')!r}. Expected {_VERSION}. "
+            "This index was saved by an incompatible version of query-autocomplete; rebuild it from "
+            "the source documents with Autocomplete.create(...) and save it again."
         )
     if not isinstance(manifest.get("files"), dict):
         raise ValueError("Invalid manifest: missing file registry.")
@@ -338,7 +345,7 @@ def encode_context_graph(context_edges: dict[tuple[int, ...], list[ContextEdge]]
                     int(edge.score_id),
                 )
             )
-    header = _CONTEXT_HEADER.pack(b"CTXT", _CONTEXT_GRAPH_VERSION, len(nodes), len(payload))
+    header = _CONTEXT_HEADER.pack(b"CTXT", _VERSION, len(nodes), len(payload))
     node_blob = bytearray()
     for key, offset in nodes:
         if len(key) > _CONTEXT_MAX_KEY_TOKENS:
@@ -361,10 +368,10 @@ def decode_context_graph_bytes(data: bytes, *, error_label: str) -> dict[tuple[i
         magic, version, node_count, payload_size = _CONTEXT_HEADER.unpack_from(data, 0)
     except struct.error as exc:
         raise ValueError(error_label) from exc
-    if magic != b"CTXT" or version not in {_VERSION, _CONTEXT_GRAPH_VERSION}:
+    if magic != b"CTXT" or version != _VERSION:
         raise ValueError(error_label)
-    node_record = _CONTEXT_NODE_RECORD_V2 if version == _VERSION else _CONTEXT_NODE_RECORD
-    max_key_tokens = 3 if version == _VERSION else _CONTEXT_MAX_KEY_TOKENS
+    node_record = _CONTEXT_NODE_RECORD
+    max_key_tokens = _CONTEXT_MAX_KEY_TOKENS
     node_blob_size = node_count * node_record.size
     start = _CONTEXT_HEADER.size
     end = start + node_blob_size

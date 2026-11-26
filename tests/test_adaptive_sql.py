@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -227,6 +229,36 @@ class AdaptiveSqlTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Malformed SQL compiled index"):
                     AdaptiveStore.open(str(db_path)).suggest("how to bui", topk=5)
 
+    def test_compiled_index_from_older_format_is_rebuilt_from_stored_documents(self) -> None:
+        with self._patched_modules():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                db_path = Path(tmpdir) / "adaptive.sqlite3"
+                store = AdaptiveStore.open(str(db_path))
+                store.add_documents(["crème brûlée recipe", "crème brûlée tips"])
+                store.suggest("crè")
+                conn = sqlite3.connect(db_path)
+                try:
+                    old_id = conn.execute("SELECT current_index_id FROM store_metadata WHERE id = 1").fetchone()[0]
+                    manifest = json.loads(
+                        conn.execute("SELECT manifest_json FROM compiled_indexes WHERE id = ?", (old_id,)).fetchone()[0]
+                    )
+                    manifest["format_version"] = 2
+                    conn.execute(
+                        "UPDATE compiled_indexes SET manifest_json = ? WHERE id = ?", (json.dumps(manifest), old_id)
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                self._clear_engine_cache()
+                reopened = AdaptiveStore.open(str(db_path))
+                self.assertTrue(any(s.startswith("crème brûlée") for s in reopened.suggest("crème br", topk=5)))
+                conn = sqlite3.connect(db_path)
+                try:
+                    new_id = conn.execute("SELECT current_index_id FROM store_metadata WHERE id = 1").fetchone()[0]
+                finally:
+                    conn.close()
+                self.assertNotEqual(new_id, old_id)
+
     def test_missing_sql_blob_raises_value_error(self) -> None:
         with self._patched_modules():
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -328,6 +360,116 @@ class AdaptiveSqlTests(unittest.TestCase):
         byte_cache.put(("store", 2, 0), large)
         self.assertLessEqual(byte_cache.byte_size, small_size + 1)
         self.assertTrue(large_size > small_size)
+
+    def test_in_memory_store_keeps_documents_between_calls(self) -> None:
+        with self._patched_modules():
+            store = AdaptiveStore.open("sqlite:///:memory:")
+            store.add_documents([Document(text="alpha beta gamma", doc_id="a")])
+            self.assertEqual([doc.doc_id for doc in store.list_documents()], ["a"])
+            self.assertIn("alpha beta gamma", store.suggest("alpha beta ", topk=5))
+
+    def test_bare_memory_path_opens_in_memory_store_without_creating_a_file(self) -> None:
+        with self._patched_modules():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                previous_cwd = Path.cwd()
+                os.chdir(tmpdir)
+                try:
+                    store = AdaptiveStore.open(":memory:")
+                    store.add_documents(["alpha beta gamma"])
+                    self.assertTrue(store.suggest("alp"))
+                    self.assertEqual(list(Path(tmpdir).iterdir()), [])
+                finally:
+                    os.chdir(previous_cwd)
+
+    def test_in_memory_stores_are_isolated(self) -> None:
+        with self._patched_modules():
+            first = AdaptiveStore.open("sqlite:///:memory:")
+            second = AdaptiveStore.open("sqlite:///:memory:")
+            first.add_documents(["alpha beta gamma"])
+            second.add_documents(["delta epsilon zeta"])
+            self.assertTrue(first.suggest("alp"))
+            self.assertEqual(second.suggest("alp"), [])
+            self.assertTrue(second.suggest("del"))
+
+    def test_background_rebuild_serves_previous_index_until_new_one_is_ready(self) -> None:
+        with self._patched_modules():
+            store = AdaptiveStore.open("sqlite:///:memory:", background_rebuild=True)
+            store.add_documents([Document(text="alpha beta gamma", doc_id="a")])
+            # The first build has nothing to fall back to, so it runs synchronously.
+            self.assertIn("alpha beta gamma", store.suggest("alpha beta ", topk=5))
+
+            release = threading.Event()
+            started = threading.Event()
+            real_compile = adaptive_module.compile_index
+
+            def slow_compile(*args, **kwargs):
+                started.set()
+                self.assertTrue(release.wait(timeout=10))
+                return real_compile(*args, **kwargs)
+
+            with patch.object(adaptive_module, "compile_index", slow_compile):
+                store.add_documents([Document(text="delta epsilon zeta", doc_id="d")])
+                # Answered immediately from the old index while the rebuild is blocked.
+                self.assertIn("alpha beta gamma", store.suggest("alpha beta ", topk=5))
+                self.assertTrue(started.wait(timeout=10))
+                self.assertEqual(store.suggest("delta eps", topk=5), [])
+                release.set()
+                thread = store._rebuild_thread
+                if thread is not None:
+                    thread.join(timeout=10)
+
+            self.assertIn("delta epsilon zeta", store.suggest("delta epsilon ", topk=5))
+            self.assertIn("alpha beta gamma", store.suggest("alpha beta ", topk=5))
+
+    def test_background_rebuild_discards_result_when_documents_change_mid_build(self) -> None:
+        with self._patched_modules():
+            store = AdaptiveStore.open("sqlite:///:memory:", background_rebuild=True)
+            store.add_documents(["alpha beta gamma"])
+            store.suggest("alp")
+
+            release = threading.Event()
+            started = threading.Event()
+            real_compile = adaptive_module.compile_index
+            calls = []
+
+            def slow_first_compile(*args, **kwargs):
+                calls.append(args)
+                if len(calls) == 1:
+                    started.set()
+                    self.assertTrue(release.wait(timeout=10))
+                return real_compile(*args, **kwargs)
+
+            with patch.object(adaptive_module, "compile_index", slow_first_compile):
+                store.add_documents(["delta epsilon zeta"])
+                store.suggest("alp")
+                self.assertTrue(started.wait(timeout=10))
+                store.add_documents(["theta iota kappa"])
+                release.set()
+                thread = store._rebuild_thread
+                if thread is not None:
+                    thread.join(timeout=10)
+
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(store.suggest("the"))
+            self.assertTrue(store.suggest("del"))
+
+    def test_background_rebuild_error_surfaces_on_next_query(self) -> None:
+        with self._patched_modules():
+            store = AdaptiveStore.open("sqlite:///:memory:", background_rebuild=True)
+            store.add_documents(["alpha beta gamma"])
+            store.suggest("alp")
+
+            def broken_compile(*_args, **_kwargs):
+                raise RuntimeError("compile failed")
+
+            with patch.object(adaptive_module, "compile_index", broken_compile):
+                store.add_documents(["delta epsilon zeta"])
+                self.assertTrue(store.suggest("alp"))  # still served from the old index
+                thread = store._rebuild_thread
+                if thread is not None:
+                    thread.join(timeout=10)
+                with self.assertRaisesRegex(RuntimeError, "compile failed"):
+                    store.suggest("alp")
 
     @staticmethod
     def _patched_modules():

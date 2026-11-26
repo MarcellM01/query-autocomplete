@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "query-autocomplete"
-version = "0.1.6"
+version = "0.2.0"
 description = "Local, typo-tolerant search-box autocomplete for Python apps without Elasticsearch, Meilisearch, Algolia, or Typesense."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -37,15 +37,14 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Text Processing :: Indexing",
 ]
 
 dependencies = [
-    "marisa-trie",
-    "pypdf",
-    "python-docx",
+    "marisa-trie>=1.0",
 ]
 
 [project.optional-dependencies]
@@ -53,15 +52,10 @@ dev = [
     "build",
     "pytest",
 ]
-cli = [
-    "prompt-toolkit",
-]
 chunking = [
     "pysbd",
 ]
 all = [
-    "pypdf",
-    "python-docx",
     "pysbd",
 ]
 

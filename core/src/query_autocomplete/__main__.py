@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from query_autocomplete.config import BuildConfig, QualityProfile, SuggestConfig, apply_quality_profile
@@ -21,7 +22,6 @@ def _cmd_build(ns: argparse.Namespace) -> int:
     if ns.max_indexed_prefix_chars is not None:
         overrides["max_indexed_prefix_chars"] = max(1, ns.max_indexed_prefix_chars)
     if overrides:
-        from dataclasses import replace
         build_config = replace(build_config, **overrides)
 
     docs = coerce_documents(ns.input)
@@ -42,7 +42,7 @@ def _cmd_suggest(ns: argparse.Namespace) -> int:
     if ns.max_words is not None:
         suggest_kwargs["max_words"] = max(1, ns.max_words)
     if ns.length_bias is not None:
-        suggest_kwargs["length_bias"] = ns.length_bias
+        suggest_kwargs["suggest_config"] = replace(engine.suggest_config, default_length_bias=ns.length_bias)
 
     if ns.query:
         results = engine.suggest(ns.query, **suggest_kwargs)
@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     build_p = sub.add_parser("build", help="Build an index from one or more corpus files.")
     build_p.add_argument(
         "--input", type=Path, nargs="+", required=True,
-        metavar="FILE", help="Corpus files (.txt, .pdf, or .docx). Multiple files are merged.",
+        metavar="FILE", help="Plain-text corpus files (.txt, .md, ...). Multiple files are merged.",
     )
     build_p.add_argument("--output", type=Path, required=True, metavar="DIR", help="Artifact directory to create.")
     build_p.add_argument(

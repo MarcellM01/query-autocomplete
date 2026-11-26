@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import heapq
 import math
+import os
+import shutil
+import tempfile
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from operator import itemgetter
 from pathlib import Path
 
 from query_autocomplete.artifacts import resolve_artifact_directory
@@ -94,18 +99,57 @@ def write_compiled_index(
     prefix_index: PrefixIndex,
     output_dir: str | Path,
 ) -> None:
-    artifact_dir = resolve_artifact_directory(output_dir)
-    artifact_dir.mkdir(parents=True, exist_ok=True)
+    """Write the index files to ``output_dir`` atomically.
 
-    write_vocab_strings(artifact_dir / VOCAB_STRINGS_FILENAME, compiled.vocab_strings)
-    write_vocab_bin(artifact_dir / VOCAB_BIN_FILENAME, compiled.vocab_entries)
-    prefix_index.save(artifact_dir / PREFIX_FILENAME)
-    write_token_postings(artifact_dir / TOKEN_POSTINGS_FILENAME, compiled.token_postings)
-    write_phrase_lexicon(artifact_dir / PHRASE_LEXICON_FILENAME, compiled.phrase_entries)
-    write_context_graph(artifact_dir / CONTEXT_GRAPH_FILENAME, compiled.context_edges)
-    write_serve_scores(artifact_dir / SERVE_SCORES_FILENAME, compiled.serve_scores)
-    write_scorer_payload(artifact_dir / SCORER_FILENAME, compiled.scorer_payload)
-    write_manifest(artifact_dir / MANIFEST_FILENAME, compiled.metadata)
+    Files are written to a temporary sibling directory which is then renamed into place,
+    so a crash or full disk mid-save never leaves a half-written index behind; readers
+    see either the previous artifact or the complete new one. An existing directory is
+    only replaced if it is empty or is itself a saved index (has a manifest), so pointing
+    ``save()`` at an unrelated folder cannot delete its contents.
+    """
+    artifact_dir = resolve_artifact_directory(output_dir)
+    if artifact_dir.exists():
+        if not artifact_dir.is_dir():
+            raise FileExistsError(f"Cannot save index: {artifact_dir} exists and is not a directory.")
+        if any(artifact_dir.iterdir()) and not (artifact_dir / MANIFEST_FILENAME).exists():
+            raise FileExistsError(
+                f"Cannot save index into {artifact_dir}: the directory is not empty and is not a saved "
+                "index. Choose an empty or new directory."
+            )
+    artifact_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{artifact_dir.name}.tmp-", dir=artifact_dir.parent))
+    try:
+        write_vocab_strings(staging_dir / VOCAB_STRINGS_FILENAME, compiled.vocab_strings)
+        write_vocab_bin(staging_dir / VOCAB_BIN_FILENAME, compiled.vocab_entries)
+        prefix_index.save(staging_dir / PREFIX_FILENAME)
+        write_token_postings(staging_dir / TOKEN_POSTINGS_FILENAME, compiled.token_postings)
+        write_phrase_lexicon(staging_dir / PHRASE_LEXICON_FILENAME, compiled.phrase_entries)
+        write_context_graph(staging_dir / CONTEXT_GRAPH_FILENAME, compiled.context_edges)
+        write_serve_scores(staging_dir / SERVE_SCORES_FILENAME, compiled.serve_scores)
+        write_scorer_payload(staging_dir / SCORER_FILENAME, compiled.scorer_payload)
+        # The manifest goes last: a directory without one is never treated as an index.
+        write_manifest(staging_dir / MANIFEST_FILENAME, compiled.metadata)
+        _swap_directory_into_place(staging_dir, artifact_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+
+def _swap_directory_into_place(staging_dir: Path, target_dir: Path) -> None:
+    if not target_dir.exists():
+        os.replace(staging_dir, target_dir)
+        return
+    # Directories cannot be atomically replaced while non-empty, so move the old one
+    # aside first, rename the new one in, then delete the old one.
+    retired_dir = Path(tempfile.mkdtemp(prefix=f".{target_dir.name}.old-", dir=target_dir.parent))
+    retired_dir.rmdir()
+    os.replace(target_dir, retired_dir)
+    try:
+        os.replace(staging_dir, target_dir)
+    except BaseException:
+        os.replace(retired_dir, target_dir)
+        raise
+    shutil.rmtree(retired_dir, ignore_errors=True)
 
 
 def compile_index(
@@ -134,31 +178,36 @@ def compile_index(
     tok_post = sum(len(l) for l in token_lines)
 
     vocab, token_to_id, unigram_counts, doc_freq = _build_vocab(token_lines)
+    # Every later pass works on integer token ids; convert the corpus once.
+    id_lines = [[token_to_id[token] for token in tokens] for tokens in token_lines]
     phrase_entries, phrase_counts, phrase_lookup = _mine_phrases(
-        token_lines,
+        id_lines,
         unigram_counts,
-        token_to_id,
         vocab,
         config=config,
     )
     scorer_payload = LocalNgramScorer.from_lines(token_lines).to_payload()
     score_table = ScoreTable()
     vocab_strings, vocab_entries = _build_vocab_files(vocab, unigram_counts, doc_freq, phrase_entries, config=config)
+    continuation_entropy = _token_continuation_entropy(id_lines, len(vocab))
+    context_specificity = _token_context_specificity(id_lines, len(vocab))
     prefix_blocks, prefix_to_block = _build_prefix_blocks(
         vocab,
-        token_to_id,
         unigram_counts,
         doc_freq,
-        token_lines,
+        continuation_entropy=continuation_entropy,
+        context_specificity=context_specificity,
         score_table=score_table,
         config=config,
     )
     context_edges = _build_context_graph(
-        token_lines,
+        id_lines,
         phrase_lookup,
         vocab,
         unigram_counts,
         phrase_counts,
+        continuation_entropy=continuation_entropy,
+        context_specificity=context_specificity,
         score_table=score_table,
         config=config,
     )
@@ -327,52 +376,55 @@ def _build_vocab(
 
 
 def _mine_phrases(
-    token_lines: list[list[str]],
+    id_lines: list[list[int]],
     unigram_counts: Counter[str],
-    token_to_id: dict[str, int],
     vocab: list[str],
     *,
     config: BuildConfig,
 ) -> tuple[list[PhraseEntry], Counter[tuple[int, ...]], dict[tuple[int, ...], int]]:
-    counts: Counter[tuple[int, ...]] = Counter()
-    seg_sets: dict[tuple[int, ...], set[int]] = defaultdict(set)
-    left_extensions: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
-    right_extensions: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
     max_len = max(2, int(config.phrase_max_len))
-    for line_index, tokens in enumerate(token_lines):
-        ids = [token_to_id[token] for token in tokens]
-        seen_in_line: set[tuple[int, ...]] = set()
-        for start in range(len(ids)):
-            for width in range(2, min(max_len, len(ids) - start) + 1):
-                seq = tuple(ids[start : start + width])
-                counts[seq] += 1
-                seen_in_line.add(seq)
-                if start > 0:
-                    left_extensions[seq][ids[start - 1]] += 1
-                if start + width < len(ids):
-                    right_extensions[seq][ids[start + width]] += 1
-        for seq in seen_in_line:
-            seg_sets[seq].add(line_index)
-    doc_freq: Counter[tuple[int, ...]] = Counter({seq: len(segs) for seq, segs in seg_sets.items()})
-    total_positions = max(1, sum(len(line) for line in token_lines))
+    min_count = int(config.phrase_min_count)
     min_doc_freq = max(1, int(config.phrase_min_doc_freq))
-    kept = [
+
+    # Pass 1: n-gram counts and the number of lines each n-gram occurs in.
+    counts: dict[tuple[int, ...], int] = {}
+    line_freq: dict[tuple[int, ...], int] = {}
+    for ids in id_lines:
+        n = len(ids)
+        seen_in_line: set[tuple[int, ...]] = set()
+        for start in range(n - 1):
+            for width in range(2, min(max_len, n - start) + 1):
+                seq = tuple(ids[start : start + width])
+                counts[seq] = counts.get(seq, 0) + 1
+                seen_in_line.add(seq)
+        for seq in seen_in_line:
+            line_freq[seq] = line_freq.get(seq, 0) + 1
+
+    total_positions = max(1, sum(len(ids) for ids in id_lines))
+    boundary_min_count = int(config.phrase_boundary_generic_min_count)
+    min_pmi = float(config.phrase_min_pmi)
+    candidates = [
         seq
         for seq, count in counts.items()
-        if count >= config.phrase_min_count
-        and doc_freq[seq] >= min_doc_freq
-        and _phrase_quality(seq, counts[seq]) >= 2.0
-        and _phrase_pmi(seq, count, vocab, unigram_counts, total_positions) >= float(config.phrase_min_pmi)
-        and _phrase_boundary_quality(seq, count, vocab, min_count=int(config.phrase_boundary_generic_min_count))
-        and not _has_dominant_extension(
-            seq,
-            count,
-            left_extensions,
-            right_extensions,
-            max_ratio=float(config.phrase_max_dominant_extension_ratio),
-        )
+        if count >= min_count
+        and line_freq[seq] >= min_doc_freq
+        and _phrase_quality(seq, count) >= 2.0
+        and _phrase_pmi(seq, count, vocab, unigram_counts, total_positions) >= min_pmi
+        and _phrase_boundary_quality(seq, count, vocab, min_count=boundary_min_count)
     ]
-    kept.sort(key=lambda seq: (-counts[seq], len(seq), seq))
+
+    # Pass 2: neighbouring-token counts, gathered only for the (few) surviving candidates
+    # instead of for every n-gram in the corpus.
+    max_ratio = float(config.phrase_max_dominant_extension_ratio)
+    if candidates and max_ratio < 1.0:
+        left_extensions, right_extensions = _phrase_extensions(id_lines, set(candidates), max_len=max_len)
+        candidates = [
+            seq
+            for seq in candidates
+            if not _has_dominant_extension(seq, counts[seq], left_extensions, right_extensions, max_ratio=max_ratio)
+        ]
+
+    kept = sorted(candidates, key=lambda seq: (-counts[seq], len(seq), seq))
     phrases: list[PhraseEntry] = []
     lookup: dict[tuple[int, ...], int] = {}
     for phrase_id, seq in enumerate(kept):
@@ -386,6 +438,32 @@ def _mine_phrases(
             )
         )
     return phrases, Counter({seq: counts[seq] for seq in kept}), lookup
+
+
+def _phrase_extensions(
+    id_lines: list[list[int]],
+    candidates: set[tuple[int, ...]],
+    *,
+    max_len: int,
+) -> tuple[dict[tuple[int, ...], Counter[int]], dict[tuple[int, ...], Counter[int]]]:
+    left_extensions: dict[tuple[int, ...], Counter[int]] = {}
+    right_extensions: dict[tuple[int, ...], Counter[int]] = {}
+    widths = sorted({len(seq) for seq in candidates})
+    for ids in id_lines:
+        n = len(ids)
+        for start in range(n - 1):
+            for width in widths:
+                end = start + width
+                if end > n:
+                    break
+                seq = tuple(ids[start:end])
+                if seq not in candidates:
+                    continue
+                if start > 0:
+                    left_extensions.setdefault(seq, Counter())[ids[start - 1]] += 1
+                if end < n:
+                    right_extensions.setdefault(seq, Counter())[ids[end]] += 1
+    return left_extensions, right_extensions
 
 
 def _phrase_quality(seq: tuple[int, ...], count: int) -> float:
@@ -479,52 +557,50 @@ def _build_vocab_files(
 
 def _build_prefix_blocks(
     vocab: list[str],
-    token_to_id: dict[str, int],
     unigram_counts: Counter[str],
     doc_freq: Counter[str],
-    token_lines: list[list[str]],
     *,
+    continuation_entropy: dict[int, float],
+    context_specificity: dict[int, float],
     score_table: ScoreTable,
     config: BuildConfig,
 ) -> tuple[list[list[TokenPosting]], dict[str, int]]:
     buckets: dict[str, list[int]] = defaultdict(list)
-    continuation_entropy = _token_continuation_entropy(token_to_id, vocab, token_lines=token_lines)
-    context_specificity = _token_context_specificity(token_to_id, vocab, token_lines=token_lines)
-    for token in vocab:
+    for token_id, token in enumerate(vocab):
         limit = min(len(token), config.max_indexed_prefix_chars)
-        token_id = token_to_id[token]
         for width in range(1, limit + 1):
             buckets[token[:width]].append(token_id)
+    # Per-token scores are the same in every bucket, so compute them once per token.
+    rank_score: list[int] = []
+    posting_score: list[int] = []
+    for token_id, token in enumerate(vocab):
+        unigram_log = math.log(unigram_counts[token] + 1.0)
+        doc_freq_log = math.log(doc_freq[token] + 1.0)
+        rank_score.append(
+            _quantize_score(
+                0.45 * unigram_log
+                + 0.20 * doc_freq_log
+                + 0.20 * continuation_entropy[token_id]
+                + 0.15 * context_specificity[token_id]
+            )
+        )
+        posting_score.append(
+            _quantize_score(
+                0.40 * unigram_log
+                + 0.20 * doc_freq_log
+                + 0.20 * continuation_entropy[token_id]
+                + 0.20 * context_specificity[token_id]
+            )
+        )
     block_map: dict[str, int] = {}
     blocks: list[list[TokenPosting]] = []
+    top = config.top_tokens_per_prefix
     for prefix in sorted(buckets):
-        ranked = sorted(
-            set(buckets[prefix]),
-            key=lambda token_id: (
-                -_quantize_score(
-                    0.45 * math.log(unigram_counts[vocab[token_id]] + 1.0)
-                    + 0.20 * math.log(doc_freq[vocab[token_id]] + 1.0)
-                    + 0.20 * continuation_entropy[token_id]
-                    + 0.15 * context_specificity[token_id]
-                ),
-                token_id,
-            ),
-        )[: config.top_tokens_per_prefix]
-        block_id = len(blocks)
-        block_map[prefix] = block_id
+        ranked = sorted(set(buckets[prefix]), key=lambda token_id: (-rank_score[token_id], token_id))[:top]
+        block_map[prefix] = len(blocks)
         blocks.append(
             [
-                TokenPosting(
-                    token_id=token_id,
-                    score_id=score_table.intern(
-                        _quantize_score(
-                            0.40 * math.log(unigram_counts[vocab[token_id]] + 1.0)
-                            + 0.20 * math.log(doc_freq[vocab[token_id]] + 1.0)
-                            + 0.20 * continuation_entropy[token_id]
-                            + 0.20 * context_specificity[token_id]
-                        )
-                    ),
-                )
+                TokenPosting(token_id=token_id, score_id=score_table.intern(posting_score[token_id]))
                 for token_id in ranked
             ]
         )
@@ -532,62 +608,82 @@ def _build_prefix_blocks(
 
 
 def _build_context_graph(
-    token_lines: list[list[str]],
+    id_lines: list[list[int]],
     phrase_lookup: dict[tuple[int, ...], int],
     vocab: list[str],
     unigram_counts: Counter[str],
     phrase_counts: Counter[tuple[int, ...]],
     *,
+    continuation_entropy: dict[int, float],
+    context_specificity: dict[int, float],
     score_table: ScoreTable,
     config: BuildConfig,
 ) -> dict[tuple[int, ...], list[ContextEdge]]:
-    token_history_counts: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
-    phrase_history_counts: dict[tuple[int, ...], Counter[int]] = defaultdict(Counter)
-    token_to_id = {token: index for index, token in enumerate(vocab)}
-    phrase_by_id = {phrase_id: key for key, phrase_id in phrase_lookup.items()}
-    continuation_entropy = _token_continuation_entropy(token_to_id, vocab, token_lines=token_lines)
-    context_specificity = _token_context_specificity(token_to_id, vocab, token_lines=token_lines)
-    phrase_support = {
-        phrase_id: math.log(phrase_counts[key] + 1.0) * len(key)
-        for phrase_id, key in phrase_by_id.items()
-    }
-    phrase_branching = _phrase_branching_score(token_to_id, phrase_by_id, token_lines)
-    for tokens in token_lines:
-        ids = [token_to_id[token] for token in tokens]
-        for index, token_id in enumerate(ids):
-            for history_width in range(1, min(config.max_context_tokens, index) + 1):
-                key = tuple(ids[index - history_width : index])
-                token_history_counts[key][token_id] += 1
-            for history_width in range(1, min(config.max_context_tokens, index) + 1):
-                key = tuple(ids[index - history_width : index])
-                for width in range(2, min(config.phrase_max_len, len(ids) - index) + 1):
-                    seq = tuple(ids[index : index + width])
-                    phrase_id = phrase_lookup.get(seq)
+    max_context = config.max_context_tokens
+    max_phrase = config.phrase_max_len
+
+    token_history_counts: dict[tuple[int, ...], dict[int, int]] = {}
+    phrase_history_counts: dict[tuple[int, ...], dict[int, int]] = {}
+    for ids in id_lines:
+        n = len(ids)
+        for index in range(1, n):
+            token_id = ids[index]
+            # Phrases starting here are the same for every history width; look them up once.
+            matches: list[int] = []
+            if phrase_lookup:
+                for width in range(2, min(max_phrase, n - index) + 1):
+                    phrase_id = phrase_lookup.get(tuple(ids[index : index + width]))
                     if phrase_id is not None:
-                        phrase_history_counts[key][phrase_id] += 1
+                        matches.append(phrase_id)
+            for history_width in range(1, min(max_context, index) + 1):
+                key = tuple(ids[index - history_width : index])
+                token_counts = token_history_counts.get(key)
+                if token_counts is None:
+                    token_counts = token_history_counts[key] = {}
+                token_counts[token_id] = token_counts.get(token_id, 0) + 1
+                if matches:
+                    phrase_history = phrase_history_counts.get(key)
+                    if phrase_history is None:
+                        phrase_history = phrase_history_counts[key] = {}
+                    for phrase_id in matches:
+                        phrase_history[phrase_id] = phrase_history.get(phrase_id, 0) + 1
+
+    # Per-target score terms do not depend on the history key; compute them once.
+    token_terms = [
+        (
+            0.20 * math.log(unigram_counts[token] + 1.0),
+            0.15 * continuation_entropy[token_id],
+            0.10 * context_specificity[token_id],
+        )
+        for token_id, token in enumerate(vocab)
+    ]
+    phrase_branching = _phrase_branching_score(id_lines, {phrase_id: key for key, phrase_id in phrase_lookup.items()})
+    phrase_terms = {
+        phrase_id: (0.30 * (math.log(phrase_counts[key] + 1.0) * len(key)), 0.25 * phrase_branching[phrase_id])
+        for key, phrase_id in phrase_lookup.items()
+    }
+    count_by_value = itemgetter(1)
     out: dict[tuple[int, ...], list[ContextEdge]] = {}
-    for key in sorted(set(token_history_counts) | set(phrase_history_counts)):
+    for key in sorted(token_history_counts):
         edges: list[ContextEdge] = []
-        for token_id, count in token_history_counts[key].most_common(config.top_next_tokens):
-            token = vocab[token_id]
-            score_id = score_table.intern(
-                _quantize_score(
-                    0.55 * math.log(count + 1.0)
-                    + 0.20 * math.log(unigram_counts[token] + 1.0)
-                    + 0.15 * continuation_entropy[token_id]
-                    + 0.10 * context_specificity[token_id]
-                )
+        # heapq.nlargest(..., key=count) is exactly what Counter.most_common(n) does,
+        # including keeping first-seen order among equal counts.
+        for token_id, count in heapq.nlargest(config.top_next_tokens, token_history_counts[key].items(), key=count_by_value):
+            unigram_term, entropy_term, specificity_term = token_terms[token_id]
+            score = 0.55 * math.log(count + 1.0) + unigram_term + entropy_term + specificity_term
+            edges.append(
+                ContextEdge(target_id=token_id, target_type=EDGE_TYPE_TOKEN, score_id=score_table.intern(_quantize_score(score)))
             )
-            edges.append(ContextEdge(target_id=token_id, target_type=EDGE_TYPE_TOKEN, score_id=score_id))
-        for phrase_id, count in phrase_history_counts[key].most_common(config.top_next_phrases):
-            score_id = score_table.intern(
-                _quantize_score(
-                    0.45 * math.log(count + 1.0)
-                    + 0.30 * phrase_support[phrase_id]
-                    + 0.25 * phrase_branching[phrase_id]
+        phrase_history = phrase_history_counts.get(key)
+        if phrase_history:
+            for phrase_id, count in heapq.nlargest(config.top_next_phrases, phrase_history.items(), key=count_by_value):
+                support_term, branching_term = phrase_terms[phrase_id]
+                score = 0.45 * math.log(count + 1.0) + support_term + branching_term
+                edges.append(
+                    ContextEdge(
+                        target_id=phrase_id, target_type=EDGE_TYPE_PHRASE, score_id=score_table.intern(_quantize_score(score))
+                    )
                 )
-            )
-            edges.append(ContextEdge(target_id=phrase_id, target_type=EDGE_TYPE_PHRASE, score_id=score_id))
         out[key] = edges
     return out
 
@@ -596,67 +692,52 @@ def _quantize_score(value: float) -> int:
     return int(round(value * 1024.0))
 
 
-def _token_continuation_entropy(
-    token_to_id: dict[str, int],
-    vocab: list[str],
-    *,
-    token_lines: list[list[str]] | None = None,
-) -> dict[int, float]:
-    if token_lines is None:
-        return {token_id: 0.0 for token_id in range(len(vocab))}
-    next_counts: dict[int, Counter[int]] = defaultdict(Counter)
-    for tokens in token_lines:
-        ids = [token_to_id[token] for token in tokens]
+def _token_continuation_entropy(id_lines: list[list[int]], vocab_size: int) -> dict[int, float]:
+    next_counts: dict[int, dict[int, int]] = {}
+    for ids in id_lines:
         for left, right in zip(ids, ids[1:]):
-            next_counts[left][right] += 1
-    return {token_id: _entropy(counter) for token_id, counter in next_counts.items()} | {
-        token_id: 0.0 for token_id in range(len(vocab)) if token_id not in next_counts
+            followers = next_counts.get(left)
+            if followers is None:
+                followers = next_counts[left] = {}
+            followers[right] = followers.get(right, 0) + 1
+    return {token_id: _entropy(next_counts[token_id]) if token_id in next_counts else 0.0 for token_id in range(vocab_size)}
+
+
+def _token_context_specificity(id_lines: list[list[int]], vocab_size: int) -> dict[int, float]:
+    left_contexts: dict[int, set[int]] = defaultdict(set)
+    total_contexts = 0
+    for ids in id_lines:
+        for left, right in zip(ids, ids[1:]):
+            left_contexts[right].add(left)
+        total_contexts += max(0, len(ids) - 1)
+    total_contexts = max(total_contexts, 1)
+    return {
+        token_id: -math.log((len(left_contexts.get(token_id, ())) + 1.0) / (total_contexts + 1.0))
+        for token_id in range(vocab_size)
     }
 
 
-def _token_context_specificity(
-    token_to_id: dict[str, int],
-    vocab: list[str],
-    *,
-    token_lines: list[list[str]] | None = None,
-) -> dict[int, float]:
-    if token_lines is None:
-        return {token_id: 0.0 for token_id in range(len(vocab))}
-    left_contexts: dict[int, set[int]] = defaultdict(set)
-    total_contexts = 0
-    for tokens in token_lines:
-        ids = [token_to_id[token] for token in tokens]
-        for left, right in zip(ids, ids[1:]):
-            left_contexts[right].add(left)
-            total_contexts += 1
-    total_contexts = max(total_contexts, 1)
-    scores: dict[int, float] = {}
-    for token_id in range(len(vocab)):
-        context_count = len(left_contexts.get(token_id, set()))
-        scores[token_id] = -math.log((context_count + 1.0) / (total_contexts + 1.0))
-    return scores
-
-
 def _phrase_branching_score(
-    token_to_id: dict[str, int],
+    id_lines: list[list[int]],
     phrase_by_id: dict[int, tuple[int, ...]],
-    token_lines: list[list[str]],
 ) -> dict[int, float]:
+    """log(1 + number of distinct tokens that follow each phrase's prefix in the corpus)."""
     if not phrase_by_id:
         return {}
-    prefix_branching: dict[tuple[int, ...], set[int]] = defaultdict(set)
-    for tokens in token_lines:
-        ids = tuple(token_to_id[token] for token in tokens)
-        for start in range(len(ids)):
-            remaining = len(ids) - start
-            for width in range(1, remaining):
-                prefix_branching[ids[start : start + width]].add(ids[start + width])
-    scores: dict[int, float] = {}
-    for phrase_id, token_ids in phrase_by_id.items():
-        prefix = token_ids[:-1]
-        branch_count = len(prefix_branching.get(prefix, set()))
-        scores[phrase_id] = math.log(branch_count + 1.0)
-    return scores
+    wanted = {token_ids[:-1] for token_ids in phrase_by_id.values()}
+    max_width = max(len(prefix) for prefix in wanted)
+    followers: dict[tuple[int, ...], set[int]] = {}
+    for ids in id_lines:
+        n = len(ids)
+        for start in range(n - 1):
+            for width in range(1, min(max_width, n - 1 - start) + 1):
+                prefix = tuple(ids[start : start + width])
+                if prefix in wanted:
+                    followers.setdefault(prefix, set()).add(ids[start + width])
+    return {
+        phrase_id: math.log(len(followers.get(token_ids[:-1], ())) + 1.0)
+        for phrase_id, token_ids in phrase_by_id.items()
+    }
 
 
 def _entropy(counter: Counter[int]) -> float:

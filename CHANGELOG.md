@@ -1,0 +1,50 @@
+# Changelog
+
+## 0.2.0
+
+A breaking release that makes the library smaller, faster and safer. Indexes saved with
+0.1.x cannot be loaded; rebuild them from your source text. SQLite stores rebuild their
+compiled index from the stored documents automatically.
+
+### Breaking changes
+
+- **Text only.** PDF and DOCX parsing and the `pypdf` / `python-docx` dependencies were
+  removed; `marisa-trie` is now the only runtime dependency. Extract text with the tool
+  you already use and pass strings in. `pathlib.Path` inputs still work for plain-text
+  files (`.txt`, `.md`, `.rst`, `.csv`, ...).
+- **New index format (v3).** Saved indexes from 0.1.x are rejected with a clear error.
+- **Unicode tokenizer.** Words from any script are kept whole (`café`, `москва`, `नमस्ते`),
+  where 0.1.x dropped every non-ASCII letter.
+- `suggest()` / `inspect()` no longer take `length_bias=` or `collapse_prefix_ladders=`;
+  set them through `SuggestConfig` instead, for example
+  `suggest_config=replace(index.suggest_config, collapse_prefix_ladders=False)`.
+- Passing a single string to `Autocomplete.create(...)` raises a `TypeError` instead of
+  indexing each character as its own document.
+- Config values are validated when the config is created (for example
+  `SuggestConfig(beam_width=0)` raises `ValueError`).
+- The unused `cli` extra (`prompt-toolkit`) was removed.
+
+### New
+
+- `AdaptiveStore.open(..., background_rebuild=True)`: keep answering from the previous index
+  while a new one compiles on a background thread.
+- `":memory:"` and `sqlite:///:memory:` stores now work.
+- `Autocomplete.save()` returns the directory it wrote to.
+- `Autocomplete.build_config` and `Autocomplete.suggest_config` properties.
+- Any iterable, including generators, can be passed as documents.
+- The package ships type information (`py.typed`).
+
+### Faster and more robust
+
+- Index builds are about 2x faster and use about 45% less peak memory (1M words: 24 s and
+  2.3 GB before, 11-14 s and 1.25 GB now) while producing byte-identical indexes. Phrase
+  mining now tracks neighbouring tokens only for phrase candidates, per-token scores are
+  computed once, and the corpus is converted to token ids once instead of in every pass.
+- Typo-tolerant prefix matching walks the index instead of generating every possible edit:
+  about 15-70x faster on long misspelled words (for example 323 ms to 4.5 ms).
+- Concurrent `suggest()` calls no longer queue behind one lock.
+- `Autocomplete.load()` no longer builds its structures twice.
+- Saves are atomic: a crash mid-save leaves the previous index intact, and `save()` refuses
+  to overwrite a non-empty directory that is not a saved index.
+- Editable installs (`pip install -e python-package`) now use the source tree instead of
+  a stale copy.

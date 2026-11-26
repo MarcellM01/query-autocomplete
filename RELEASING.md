@@ -22,7 +22,7 @@ PYTHONPATH=core/src ./.venv/bin/python -m pytest
 
 ```bash
 git status --short
-git add README.md docs/index.md python-package/README.md python-package/pyproject.toml core/src/query_autocomplete tests
+git add CHANGELOG.md README.md docs/index.md python-package/README.md python-package/pyproject.toml core/src/query_autocomplete tests
 git commit -m "Prepare 0.1.2 release"
 ```
 

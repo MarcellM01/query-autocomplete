@@ -9,7 +9,32 @@ from typing import Any
 from query_autocomplete.config import NormalizationConfig
 from query_autocomplete.models import Document
 
-_TOKEN_RE = re.compile(r"[0-9a-z]+(?:[._:/\\@+\-'][0-9a-z]+)*", re.IGNORECASE)
+_IN_WORD_JOINERS = r"[._:/\\@+\-']"
+
+
+@lru_cache(maxsize=1)
+def _token_re() -> re.Pattern[str]:
+    """Compile the token pattern on first use.
+
+    A word is a run of Unicode letters, digits and combining marks (so accented Latin,
+    Cyrillic, Greek, CJK, Devanagari, Thai, ... all tokenize), optionally joined by
+    in-word punctuation such as "e-mail", "node.js", "user@host" or "don't".
+    Python's ``\\w`` does not include combining marks (category M), which many scripts
+    need inside words, so they are added to the character class explicitly.
+    """
+    ranges: list[str] = []
+    start: int | None = None
+    # Combining marks all live below U+30000 except the variation selectors supplement.
+    for codepoint in range(0x30000):
+        is_mark = unicodedata.category(chr(codepoint)).startswith("M")
+        if is_mark and start is None:
+            start = codepoint
+        elif not is_mark and start is not None:
+            ranges.append(f"{re.escape(chr(start))}-{re.escape(chr(codepoint - 1))}")
+            start = None
+    ranges.append("\U000e0100-\U000e01ef")
+    word = rf"(?:[^\W_]|[{''.join(ranges)}])+"
+    return re.compile(rf"{word}(?:{_IN_WORD_JOINERS}{word})*")
 
 # Split after sentence-ending punctuation only when followed by an uppercase letter
 # or digit — conservative enough to skip abbreviations like "e.g. something".
@@ -71,7 +96,7 @@ def tokenize_text(text: str, *, config: NormalizationConfig) -> list[str]:
         return []
     if not config.strip_punctuation:
         return value.split()
-    return [match.group(0) for match in _TOKEN_RE.finditer(value)]
+    return [match.group(0) for match in _token_re().finditer(value)]
 
 
 def normalize_text(text: str, *, config: NormalizationConfig) -> str:

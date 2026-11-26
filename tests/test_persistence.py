@@ -55,7 +55,7 @@ class PersistenceTests(unittest.TestCase):
                 Autocomplete.create(DOCS, build_config=build_config, suggest_config=suggest_config).save(artifact_dir)
 
                 manifest = json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8"))
-                self.assertEqual(manifest["format_version"], 2)
+                self.assertEqual(manifest["format_version"], 3)
                 self.assertTrue((artifact_dir / VOCAB_BIN_FILENAME).exists())
                 self.assertTrue((artifact_dir / TOKEN_POSTINGS_FILENAME).exists())
                 self.assertTrue((artifact_dir / PHRASE_LEXICON_FILENAME).exists())
@@ -83,10 +83,11 @@ class PersistenceTests(unittest.TestCase):
                 os.chdir(tmpdir)
                 try:
                     default_engine = Autocomplete.create(DOCS, max_generated_words=4)
-                    default_engine.save()
+                    saved_path = default_engine.save()
                     artifact_root = Path(tmpdir) / ".query_autocomplete_artifacts"
                     artifact_dirs = list(artifact_root.iterdir())
                     self.assertEqual(len(artifact_dirs), 1)
+                    self.assertEqual(saved_path, artifact_dirs[0].resolve())
                     self.assertTrue((artifact_dirs[0] / "manifest.json").exists())
                     self.assertFalse(artifact_dirs[0].name.startswith("how-to-build"))
                     self.assertTrue(Autocomplete.load(artifact_dirs[0].name).suggest("how to bui", topk=3))

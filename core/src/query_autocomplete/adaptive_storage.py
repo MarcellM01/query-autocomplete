@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -131,17 +132,38 @@ class BaseStore(Protocol):
 class SQLiteSqlStore:
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
+        self._is_memory = db_path == ":memory:"
+        # An in-memory SQLite database lives only as long as its connection, so a
+        # ":memory:" store keeps one connection open for its whole lifetime (serialized
+        # by a lock) instead of opening a fresh, empty database for every operation.
+        self._memory_conn: sqlite3.Connection | None = None
+        self._memory_lock = threading.RLock()
 
     def cache_key(self) -> str:
+        if self._is_memory:
+            # Every in-memory store is a separate database; never share cached engines.
+            return f"sqlite-memory:{id(self)}"
         return f"sqlite:{Path(self._db_path).expanduser().resolve()}"
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        if self._is_memory:
+            with self._memory_lock:
+                if self._memory_conn is None:
+                    self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
+                    self._memory_conn.row_factory = sqlite3.Row
+                conn = self._memory_conn
+                try:
+                    yield conn
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            return
         conn = sqlite3.connect(self._db_path, timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000")
-        if self._db_path != ":memory:":
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -382,6 +404,8 @@ class SQLiteSqlStore:
 
 
 def open_store(store_url: str) -> BaseStore:
+    if store_url == ":memory:":
+        return SQLiteSqlStore(":memory:")
     if "://" not in store_url:
         return SQLiteSqlStore(str(Path(store_url).expanduser().resolve()))
     parsed = urlparse(store_url)

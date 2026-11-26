@@ -15,10 +15,13 @@ class CustomBuildHook(BuildHookInterface):
             force_include[str(source_dir)] = "core/src/query_autocomplete"
             return
 
+        if version == "editable":
+            # Editable installs resolve the package through `dev-mode-dirs` (a .pth entry
+            # pointing at core/src). Copying the sources into the wheel here would shadow
+            # that entry and freeze a stale snapshot into site-packages.
+            return
+
         force_include[str(source_dir)] = "query_autocomplete"
-        force_include_editable = build_data.setdefault("force_include_editable", {})
-        assert isinstance(force_include_editable, dict)
-        force_include_editable[str(source_dir)] = "query_autocomplete"
 
     def _resolve_core_source(self) -> Path:
         candidates = [

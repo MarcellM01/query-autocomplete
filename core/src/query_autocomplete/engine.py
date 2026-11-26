@@ -21,10 +21,16 @@ from query_autocomplete.builder import compile_index, write_compiled_index
 from query_autocomplete.config import BuildConfig, NormalizationConfig, QualityProfile, SuggestConfig, apply_quality_profile
 from query_autocomplete.input_types import DocumentLike, coerce_documents
 from query_autocomplete.indexing.prefix_index import PrefixIndex
-from query_autocomplete.models import BinaryIndexData, Document
+from query_autocomplete.models import BinaryIndexData, Document, SuggestionDiagnostic
 from query_autocomplete.reranking.base import BaseReranker
 from query_autocomplete.runtime import RuntimeIndex
 from query_autocomplete.preprocessing.preprocess import tokenize_text
+
+
+_NOT_BUILT_MESSAGE = (
+    "This Autocomplete has no index. Create one with Autocomplete.create(documents) "
+    "or load a saved one with Autocomplete.load(path)."
+)
 
 
 def _clamp01(x: float) -> float:
@@ -32,6 +38,18 @@ def _clamp01(x: float) -> float:
 
 
 class Autocomplete:
+    """In-process autocomplete index built from your own text.
+
+    Typical use::
+
+        index = Autocomplete.create(["how to build a deck", "how to build a desk"])
+        index.suggest("how to bu")      # ['how to build a deck', 'how to build a desk', ...]
+        index.save("my-index")          # later: Autocomplete.load("my-index")
+
+    Building is done once (``create`` or ``load``); ``suggest`` is then safe to call from
+    many threads at the same time.
+    """
+
     def __init__(
         self,
         documents: Iterable[DocumentLike],
@@ -65,6 +83,12 @@ class Autocomplete:
         max_generated_words: int | None = None,
         phrase_min_count: int | None = None,
     ) -> Autocomplete:
+        """Build an index from ``documents``.
+
+        ``documents`` is any iterable (a generator works) of strings, ``Document`` objects,
+        or ``pathlib.Path`` objects pointing at plain-text files. ``quality_profile`` picks
+        tuned defaults; ``build_config`` / ``suggest_config`` override individual settings.
+        """
         engine = cls(
             documents,
             build_config=build_config,
@@ -79,6 +103,7 @@ class Autocomplete:
         cls,
         path: str | Path,
     ) -> Autocomplete:
+        """Load an index previously written with :meth:`save`."""
         artifact_dir = resolve_storage_directory(path)
         if not artifact_dir.exists() or not artifact_dir.is_dir():
             raise FileNotFoundError(f"Artifact directory not found: {artifact_dir}")
@@ -90,19 +115,14 @@ class Autocomplete:
         build_config = BuildConfig(**{**build_data, "normalization": NormalizationConfig(**normalization_data)})
         suggest_config = SuggestConfig(**suggest_data)
         data = load_binary_index(artifact_dir, prefix_to_block={})
+        prefix_index = PrefixIndex()
+        prefix_index.load(artifact_dir / manifest["files"].get("prefix_trie", PREFIX_FILENAME))
         engine = cls._from_compiled(
             data,
             build_config=build_config,
             suggest_config=suggest_config,
+            prefix_index=prefix_index,
         )
-        engine._prefix_index.load(artifact_dir / manifest["files"].get("prefix_trie", PREFIX_FILENAME))
-        if engine._runtime is not None:
-            engine._runtime = RuntimeIndex(
-                data,
-                build_config=build_config,
-                suggest_config=suggest_config,
-                prefix_index=engine._prefix_index,
-            )
         engine._manifest = manifest
         engine._promotable_documents = False
         return engine
@@ -141,15 +161,32 @@ class Autocomplete:
             self._manifest = compiled.metadata
             self._built = True
 
+    @property
+    def build_config(self) -> BuildConfig:
+        """The build settings this index was compiled with."""
+        return self._build_config
+
+    @property
+    def suggest_config(self) -> SuggestConfig:
+        """The default query settings used when ``suggest`` gets no ``suggest_config``."""
+        return self._suggest_config
+
     def export_documents(self) -> list[Document]:
+        """Return copies of the source documents (empty for an index loaded from disk)."""
         return [replace(document) for document in self._documents]
 
-    def save(self, path: str | Path | None = None) -> None:
+    def save(self, path: str | Path | None = None) -> Path:
+        """Write the compiled index to ``path`` and return the artifact directory.
+
+        Without ``path`` a new uniquely named directory is created under
+        ``./.query_autocomplete_artifacts``; the returned path is the only way to find it.
+        """
         with self._lock:
             if not self._built or self._compiled is None:
-                raise RuntimeError("Call build() before save().")
+                raise RuntimeError(_NOT_BUILT_MESSAGE)
             output_dir = reserve_default_artifact_directory(self._documents) if path is None else resolve_storage_directory(path)
             write_compiled_index(self._compiled, prefix_index=self._prefix_index, output_dir=output_dir)
+            return output_dir
 
     def warm(self, sample_query: str = "a", *, topk: int = 1) -> None:
         """Initialize runtime query structures before serving real traffic."""
@@ -161,37 +198,25 @@ class Autocomplete:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         suggest_config: SuggestConfig | None = None,
         reranker: BaseReranker | None = None,
     ) -> list[str]:
-        with self._lock:
-            if not self._built or self._runtime is None:
-                raise RuntimeError("Call build() before suggest().")
-            effective_suggest_config = suggest_config if suggest_config is not None else self._suggest_config
-            if collapse_prefix_ladders is not None:
-                effective_suggest_config = replace(
-                    effective_suggest_config,
-                    collapse_prefix_ladders=bool(collapse_prefix_ladders),
-                )
-            effective_reranker = reranker or BaseReranker()
-            tk = max(1, int(topk if topk is not None else effective_suggest_config.default_top_k))
-            mw = max(1, int(max_words if max_words is not None else effective_suggest_config.max_suggestion_words))
-            self._warn_if_suggest_exceeds_build_limits(
-                text,
-                max_words=mw,
-                suggest_config=effective_suggest_config,
-            )
-            bias = _clamp01(float(length_bias if length_bias is not None else effective_suggest_config.default_length_bias))
-            ordered = self._runtime.suggest(
-                text,
-                topk=tk,
-                max_words=mw,
-                prefer_long=bias,
-                suggest_config=effective_suggest_config,
-            )
-            return effective_reranker.rerank(text, ordered)[:tk]
+        """Return up to ``topk`` completions for what the user has typed so far.
+
+        ``text`` is the raw search-box contents. A trailing space means "the last word is
+        finished, suggest what comes next"; otherwise the last word is treated as a prefix
+        and may be typo-corrected. ``max_words`` caps how many words are added.
+        """
+        runtime, config, tk, mw, bias = self._prepare_query(
+            text,
+            topk=topk,
+            max_words=max_words,
+            suggest_config=suggest_config,
+        )
+        ordered = runtime.suggest(text, topk=tk, max_words=mw, prefer_long=bias, suggest_config=config)
+        if reranker is None:
+            return ordered[:tk]
+        return reranker.rerank(text, ordered)[:tk]
 
     def inspect(
         self,
@@ -199,39 +224,47 @@ class Autocomplete:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         suggest_config: SuggestConfig | None = None,
         reranker: BaseReranker | None = None,
-    ):
+    ) -> list[SuggestionDiagnostic]:
+        """Like :meth:`suggest`, but return scores and the reasoning behind each suggestion."""
+        runtime, config, tk, mw, bias = self._prepare_query(
+            text,
+            topk=topk,
+            max_words=max_words,
+            suggest_config=suggest_config,
+        )
+        diagnostics = runtime.inspect(text, topk=tk, max_words=mw, prefer_long=bias, suggest_config=config)
+        if reranker is None:
+            return diagnostics[:tk]
+        ordered_texts = reranker.rerank(text, [item.text for item in diagnostics])[:tk]
+        by_text = {item.text: item for item in diagnostics}
+        return [by_text[item] for item in ordered_texts if item in by_text]
+
+    def _prepare_query(
+        self,
+        text: str,
+        *,
+        topk: int | None,
+        max_words: int | None,
+        suggest_config: SuggestConfig | None,
+    ) -> tuple[RuntimeIndex, SuggestConfig, int, int, float]:
+        if not isinstance(text, str):
+            raise TypeError(f"suggest() expects the query as a str, got {type(text).__name__}.")
+        # Only grab the current index under the lock. Querying a RuntimeIndex is read-only,
+        # so concurrent suggest() calls (e.g. from a threaded web server) run in parallel
+        # instead of queueing behind one another.
         with self._lock:
             if not self._built or self._runtime is None:
-                raise RuntimeError("Call build() before inspect().")
-            effective_suggest_config = suggest_config if suggest_config is not None else self._suggest_config
-            if collapse_prefix_ladders is not None:
-                effective_suggest_config = replace(
-                    effective_suggest_config,
-                    collapse_prefix_ladders=bool(collapse_prefix_ladders),
-                )
-            effective_reranker = reranker or BaseReranker()
-            tk = max(1, int(topk if topk is not None else effective_suggest_config.default_top_k))
-            mw = max(1, int(max_words if max_words is not None else effective_suggest_config.max_suggestion_words))
-            self._warn_if_suggest_exceeds_build_limits(
-                text,
-                max_words=mw,
-                suggest_config=effective_suggest_config,
-            )
-            bias = _clamp01(float(length_bias if length_bias is not None else effective_suggest_config.default_length_bias))
-            diagnostics = self._runtime.inspect(
-                text,
-                topk=tk,
-                max_words=mw,
-                prefer_long=bias,
-                suggest_config=effective_suggest_config,
-            )
-            ordered_texts = effective_reranker.rerank(text, [item.text for item in diagnostics])[:tk]
-            by_text = {item.text: item for item in diagnostics}
-            return [by_text[item] for item in ordered_texts if item in by_text]
+                raise RuntimeError(_NOT_BUILT_MESSAGE)
+            runtime = self._runtime
+            build_config = self._build_config
+            config = suggest_config if suggest_config is not None else self._suggest_config
+        tk = max(1, int(topk if topk is not None else config.default_top_k))
+        mw = max(1, int(max_words if max_words is not None else config.max_suggestion_words))
+        self._warn_if_suggest_exceeds_build_limits(text, build_config=build_config, max_words=mw, suggest_config=config)
+        bias = _clamp01(float(config.default_length_bias))
+        return runtime, config, tk, mw, bias
 
     @classmethod
     def _from_compiled(
@@ -240,10 +273,12 @@ class Autocomplete:
         *,
         build_config: BuildConfig,
         suggest_config: SuggestConfig,
+        prefix_index: PrefixIndex | None = None,
     ) -> Autocomplete:
         engine = cls([], build_config=build_config, suggest_config=suggest_config)
-        prefix_index = PrefixIndex()
-        prefix_index.build(compiled.prefix_to_block)
+        if prefix_index is None:
+            prefix_index = PrefixIndex()
+            prefix_index.build(compiled.prefix_to_block)
         engine._runtime = RuntimeIndex(
             compiled,
             build_config=build_config,
@@ -260,52 +295,55 @@ class Autocomplete:
         self,
         text: str,
         *,
+        build_config: BuildConfig,
         max_words: int,
         suggest_config: SuggestConfig,
     ) -> None:
-        if max_words > self._build_config.max_generated_words:
+        # stacklevel=4: warn() <- this method <- _prepare_query <- suggest/inspect <- caller.
+        if max_words > build_config.max_generated_words:
             warnings.warn(
                 "suggest(max_words=...) exceeds the index build budget: "
-                f"max_words={max_words}, BuildConfig.max_generated_words={self._build_config.max_generated_words}. "
+                f"max_words={max_words}, BuildConfig.max_generated_words={build_config.max_generated_words}. "
                 "Rebuild with a larger max_generated_words value if you want longer continuations to be part of the "
                 "build-time artifact budget.",
                 UserWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
-        fragment = self._query_fragment(text)
-        if fragment and len(fragment) > self._build_config.max_indexed_prefix_chars:
+        fragment = self._query_fragment(text, build_config)
+        if fragment and len(fragment) > build_config.max_indexed_prefix_chars:
             warnings.warn(
                 "The current query fragment is longer than the indexed prefix budget: "
                 f"fragment length={len(fragment)}, BuildConfig.max_indexed_prefix_chars="
-                f"{self._build_config.max_indexed_prefix_chars}. Partial-token lookup may not find completions "
+                f"{build_config.max_indexed_prefix_chars}. Partial-token lookup may not find completions "
                 "past that prefix length; rebuild with a larger max_indexed_prefix_chars value for deeper "
                 "partial-token matching.",
                 UserWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
-        if suggest_config.token_branch_limit > self._build_config.top_next_tokens:
+        if suggest_config.token_branch_limit > build_config.top_next_tokens:
             warnings.warn(
                 "SuggestConfig.token_branch_limit exceeds the token fanout stored at build time: "
                 f"token_branch_limit={suggest_config.token_branch_limit}, BuildConfig.top_next_tokens="
-                f"{self._build_config.top_next_tokens}. Rebuild with a larger top_next_tokens value if you want "
+                f"{build_config.top_next_tokens}. Rebuild with a larger top_next_tokens value if you want "
                 "more token branches available at serving time.",
                 UserWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
-        if suggest_config.phrase_branch_limit > self._build_config.top_next_phrases:
+        if suggest_config.phrase_branch_limit > build_config.top_next_phrases:
             warnings.warn(
                 "SuggestConfig.phrase_branch_limit exceeds the phrase fanout stored at build time: "
                 f"phrase_branch_limit={suggest_config.phrase_branch_limit}, BuildConfig.top_next_phrases="
-                f"{self._build_config.top_next_phrases}. Rebuild with a larger top_next_phrases value if you want "
+                f"{build_config.top_next_phrases}. Rebuild with a larger top_next_phrases value if you want "
                 "more phrase branches available at serving time.",
                 UserWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
 
-    def _query_fragment(self, text: str) -> str:
+    @staticmethod
+    def _query_fragment(text: str, build_config: BuildConfig) -> str:
         if not text or text[-1].isspace():
             return ""
-        tokens = tokenize_text(text, config=self._build_config.normalization)
+        tokens = tokenize_text(text, config=build_config.normalization)
         return tokens[-1] if tokens else ""
 
 

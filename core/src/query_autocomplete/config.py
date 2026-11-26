@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import functools
+import inspect
 from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 from typing import Any, Literal
 
 
 QualityProfile = Literal["balanced", "precision", "recall", "code_or_logs", "natural_language"]
-_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,27 @@ class NormalizationConfig:
             raise ValueError(f"Unsupported pysbd language code: {self.pysbd_language!r}") from exc
 
 
+def _track_explicit_fields(cls):
+    """Record which constructor arguments were passed explicitly.
+
+    Quality profiles only override settings the caller did not set themselves, so each
+    config remembers its explicitly passed field names in ``_explicit_fields``. Wrapping
+    the dataclass-generated ``__init__`` keeps the defaults defined in one place.
+    """
+    original_init = cls.__init__
+    signature = inspect.signature(original_init)
+
+    @functools.wraps(original_init)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        explicit = frozenset(signature.bind(self, *args, **kwargs).arguments) - {"self"}
+        original_init(self, *args, **kwargs)
+        object.__setattr__(self, "_explicit_fields", explicit)
+
+    cls.__init__ = __init__
+    return cls
+
+
+@_track_explicit_fields
 @dataclass(frozen=True)
 class BuildConfig:
     max_generated_words: int = 4
@@ -71,78 +93,38 @@ class BuildConfig:
     vocab_prune_line_count_to_apply_df: int = 5_000
     normalization: NormalizationConfig = field(default_factory=NormalizationConfig)
 
-    def __init__(
-        self,
-        max_generated_words: int | object = _UNSET,
-        max_indexed_prefix_chars: int | object = _UNSET,
-        max_context_tokens: int | object = _UNSET,
-        top_tokens_per_prefix: int | object = _UNSET,
-        top_next_tokens: int | object = _UNSET,
-        top_next_phrases: int | object = _UNSET,
-        phrase_min_count: int | object = _UNSET,
-        phrase_min_doc_freq: int | object = _UNSET,
-        phrase_min_pmi: float | object = _UNSET,
-        phrase_max_dominant_extension_ratio: float | object = _UNSET,
-        phrase_boundary_generic_min_count: int | object = _UNSET,
-        phrase_max_len: int | object = _UNSET,
-        vocab_prune_min_total_tokens: int | None | object = _UNSET,
-        vocab_prune_min_unigram_count: int | object = _UNSET,
-        vocab_prune_min_segment_freq: int | object = _UNSET,
-        vocab_prune_rescue_unigram: int | object = _UNSET,
-        vocab_prune_line_count_to_apply_df: int | object = _UNSET,
-        normalization: NormalizationConfig | object = _UNSET,
-    ) -> None:
-        raw_values = {
-            "max_generated_words": max_generated_words,
-            "max_indexed_prefix_chars": max_indexed_prefix_chars,
-            "max_context_tokens": max_context_tokens,
-            "top_tokens_per_prefix": top_tokens_per_prefix,
-            "top_next_tokens": top_next_tokens,
-            "top_next_phrases": top_next_phrases,
-            "phrase_min_count": phrase_min_count,
-            "phrase_min_doc_freq": phrase_min_doc_freq,
-            "phrase_min_pmi": phrase_min_pmi,
-            "phrase_max_dominant_extension_ratio": phrase_max_dominant_extension_ratio,
-            "phrase_boundary_generic_min_count": phrase_boundary_generic_min_count,
-            "phrase_max_len": phrase_max_len,
-            "vocab_prune_min_total_tokens": vocab_prune_min_total_tokens,
-            "vocab_prune_min_unigram_count": vocab_prune_min_unigram_count,
-            "vocab_prune_min_segment_freq": vocab_prune_min_segment_freq,
-            "vocab_prune_rescue_unigram": vocab_prune_rescue_unigram,
-            "vocab_prune_line_count_to_apply_df": vocab_prune_line_count_to_apply_df,
-            "normalization": normalization,
-        }
-        defaults: dict[str, Any] = {
-            "max_generated_words": 4,
-            "max_indexed_prefix_chars": 24,
-            "max_context_tokens": 3,
-            "top_tokens_per_prefix": 64,
-            "top_next_tokens": 32,
-            "top_next_phrases": 16,
-            "phrase_min_count": 2,
-            "phrase_min_doc_freq": 1,
-            "phrase_min_pmi": 0.0,
-            "phrase_max_dominant_extension_ratio": 0.95,
-            "phrase_boundary_generic_min_count": 8,
-            "phrase_max_len": 4,
-            "vocab_prune_min_total_tokens": 100_000,
-            "vocab_prune_min_unigram_count": 2,
-            "vocab_prune_min_segment_freq": 2,
-            "vocab_prune_rescue_unigram": 12,
-            "vocab_prune_line_count_to_apply_df": 5_000,
-            "normalization": NormalizationConfig(),
-        }
-        explicit = frozenset(name for name, value in raw_values.items() if value is not _UNSET)
-        values = {
-            name: (defaults[name] if value is _UNSET else value)
-            for name, value in raw_values.items()
-        }
-        for name, value in values.items():
-            object.__setattr__(self, name, value)
-        object.__setattr__(self, "_explicit_fields", explicit)
-        self.__post_init__()
-
     def __post_init__(self) -> None:
+        name = "BuildConfig"
+        for field_name in (
+            "max_generated_words",
+            "max_indexed_prefix_chars",
+            "max_context_tokens",
+            "top_tokens_per_prefix",
+            "top_next_tokens",
+            "top_next_phrases",
+            "phrase_min_count",
+            "phrase_min_doc_freq",
+        ):
+            _require_int(name, field_name, getattr(self, field_name), minimum=1)
+        _require_int(name, "phrase_max_len", self.phrase_max_len, minimum=2)
+        _require_int(name, "phrase_boundary_generic_min_count", self.phrase_boundary_generic_min_count, minimum=0)
+        for field_name in (
+            "vocab_prune_min_unigram_count",
+            "vocab_prune_min_segment_freq",
+            "vocab_prune_rescue_unigram",
+            "vocab_prune_line_count_to_apply_df",
+        ):
+            _require_int(name, field_name, getattr(self, field_name), minimum=0)
+        if self.vocab_prune_min_total_tokens is not None:
+            _require_int(name, "vocab_prune_min_total_tokens", self.vocab_prune_min_total_tokens, minimum=0)
+        _require_number(name, "phrase_min_pmi", self.phrase_min_pmi)
+        _require_number(
+            name, "phrase_max_dominant_extension_ratio", self.phrase_max_dominant_extension_ratio, minimum=0.0, maximum=1.0
+        )
+        if not isinstance(self.normalization, NormalizationConfig):
+            raise TypeError(
+                f"BuildConfig.normalization must be a NormalizationConfig, got {type(self.normalization).__name__}."
+            )
         if self.max_context_tokens > 6:
             raise ValueError(
                 "BuildConfig.max_context_tokens must be at most 6 because the current binary format stores "
@@ -150,6 +132,7 @@ class BuildConfig:
             )
 
 
+@_track_explicit_fields
 @dataclass(frozen=True)
 class SuggestConfig:
     default_top_k: int = 10
@@ -170,79 +153,50 @@ class SuggestConfig:
     fuzzy_prefix: bool | Literal["auto"] = "auto"
     max_edit_distance: int = 2
 
-    def __init__(
-        self,
-        default_top_k: int | object = _UNSET,
-        default_length_bias: float | object = _UNSET,
-        max_suggestion_words: int | object = _UNSET,
-        beam_width: int | object = _UNSET,
-        token_branch_limit: int | object = _UNSET,
-        phrase_branch_limit: int | object = _UNSET,
-        prior_weight: float | object = _UNSET,
-        noise_penalty_weight: float | object = _UNSET,
-        suppress_redundant_continuations: bool | object = _UNSET,
-        min_context_support_ratio: float | object = _UNSET,
-        context_support_penalty_weight: float | object = _UNSET,
-        collapse_prefix_ladders: bool | object = _UNSET,
-        collapse_prefix_ladder_strategy: Literal["best", "prefer_longest", "prefer_shortest"] | object = _UNSET,
-        unknown_context_strategy: Literal["strict", "skip"] | object = _UNSET,
-        normalize_phrase_scores_by_length: bool | object = _UNSET,
-        fuzzy_prefix: bool | Literal["auto"] | object = _UNSET,
-        max_edit_distance: int | object = _UNSET,
-    ) -> None:
-        raw_values = {
-            "default_top_k": default_top_k,
-            "default_length_bias": default_length_bias,
-            "max_suggestion_words": max_suggestion_words,
-            "beam_width": beam_width,
-            "token_branch_limit": token_branch_limit,
-            "phrase_branch_limit": phrase_branch_limit,
-            "prior_weight": prior_weight,
-            "noise_penalty_weight": noise_penalty_weight,
-            "suppress_redundant_continuations": suppress_redundant_continuations,
-            "min_context_support_ratio": min_context_support_ratio,
-            "context_support_penalty_weight": context_support_penalty_weight,
-            "collapse_prefix_ladders": collapse_prefix_ladders,
-            "collapse_prefix_ladder_strategy": collapse_prefix_ladder_strategy,
-            "unknown_context_strategy": unknown_context_strategy,
-            "normalize_phrase_scores_by_length": normalize_phrase_scores_by_length,
-            "fuzzy_prefix": fuzzy_prefix,
-            "max_edit_distance": max_edit_distance,
-        }
-        defaults: dict[str, Any] = {
-            "default_top_k": 10,
-            "default_length_bias": 0.5,
-            "max_suggestion_words": 4,
-            "beam_width": 24,
-            "token_branch_limit": 8,
-            "phrase_branch_limit": 8,
-            "prior_weight": 0.35,
-            "noise_penalty_weight": 0.35,
-            "suppress_redundant_continuations": True,
-            "min_context_support_ratio": 0.0,
-            "context_support_penalty_weight": 0.25,
-            "collapse_prefix_ladders": True,
-            "collapse_prefix_ladder_strategy": "best",
-            "unknown_context_strategy": "skip",
-            "normalize_phrase_scores_by_length": False,
-            "fuzzy_prefix": "auto",
-            "max_edit_distance": 2,
-        }
-        explicit = frozenset(name for name, value in raw_values.items() if value is not _UNSET)
-        values = {
-            name: (defaults[name] if value is _UNSET else value)
-            for name, value in raw_values.items()
-        }
-        for name, value in values.items():
-            object.__setattr__(self, name, value)
-        object.__setattr__(self, "_explicit_fields", explicit)
-        self.__post_init__()
-
     def __post_init__(self) -> None:
+        name = "SuggestConfig"
+        for field_name in ("default_top_k", "max_suggestion_words", "beam_width"):
+            _require_int(name, field_name, getattr(self, field_name), minimum=1)
+        for field_name in ("token_branch_limit", "phrase_branch_limit", "max_edit_distance"):
+            _require_int(name, field_name, getattr(self, field_name), minimum=0)
+        for field_name in ("default_length_bias", "min_context_support_ratio"):
+            _require_number(name, field_name, getattr(self, field_name), minimum=0.0, maximum=1.0)
+        for field_name in ("prior_weight", "noise_penalty_weight", "context_support_penalty_weight"):
+            _require_number(name, field_name, getattr(self, field_name), minimum=0.0)
+        for field_name in ("suppress_redundant_continuations", "collapse_prefix_ladders", "normalize_phrase_scores_by_length"):
+            if not isinstance(getattr(self, field_name), bool):
+                raise TypeError(f"SuggestConfig.{field_name} must be a bool, got {getattr(self, field_name)!r}.")
+        if self.collapse_prefix_ladder_strategy not in ("best", "prefer_longest", "prefer_shortest"):
+            raise ValueError(
+                "SuggestConfig.collapse_prefix_ladder_strategy must be 'best', 'prefer_longest', or 'prefer_shortest'."
+            )
+        if self.unknown_context_strategy not in ("strict", "skip"):
+            raise ValueError("SuggestConfig.unknown_context_strategy must be 'strict' or 'skip'.")
         if self.fuzzy_prefix not in (True, False, "auto"):
             raise ValueError("SuggestConfig.fuzzy_prefix must be True, False, or 'auto'.")
-        if int(self.max_edit_distance) < 0:
-            raise ValueError("SuggestConfig.max_edit_distance must be non-negative.")
+
+
+def _require_int(config_name: str, field_name: str, value: object, *, minimum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{config_name}.{field_name} must be an int, got {value!r}.")
+    if value < minimum:
+        raise ValueError(f"{config_name}.{field_name} must be >= {minimum}, got {value}.")
+
+
+def _require_number(
+    config_name: str,
+    field_name: str,
+    value: object,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:  # value != value: NaN
+        raise TypeError(f"{config_name}.{field_name} must be a number, got {value!r}.")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{config_name}.{field_name} must be >= {minimum}, got {value}.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{config_name}.{field_name} must be <= {maximum}, got {value}.")
 
 
 _PROFILE_DEFAULTS: dict[QualityProfile, tuple[dict[str, object], dict[str, object]]] = {

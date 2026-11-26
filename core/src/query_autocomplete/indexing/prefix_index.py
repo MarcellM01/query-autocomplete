@@ -16,7 +16,9 @@ class PrefixIndex:
 
     def __init__(self) -> None:
         self._trie = self._new_trie({})
-        self._alphabet: tuple[str, ...] = ()
+        # Character trie over all indexed prefixes: node -> sorted child characters.
+        # Used to walk only prefixes that exist when doing fuzzy matching.
+        self._children: dict[str, str] = {}
 
     @staticmethod
     def _module():
@@ -36,13 +38,13 @@ class PrefixIndex:
 
     def build(self, mapping: dict[str, int]) -> None:
         self._trie = self._new_trie(mapping)
-        self._refresh_alphabet()
+        self._refresh_children()
 
     def load(self, path: str | Path) -> None:
         trie = self._new_trie({})
         trie.load(str(path))
         self._trie = trie
-        self._refresh_alphabet()
+        self._refresh_children()
 
     def save(self, path: str | Path) -> None:
         self._trie.save(str(path))
@@ -73,7 +75,7 @@ class PrefixIndex:
         if distance <= 0:
             return []
         out: dict[int, tuple[int, str]] = {}
-        for candidate, candidate_distance in self._edit_neighbors(prefix, distance):
+        for candidate, candidate_distance in self._fuzzy_matches(prefix, distance):
             block_id = self.get_block_id(candidate)
             if block_id is None:
                 continue
@@ -94,9 +96,12 @@ class PrefixIndex:
             out[key] = int(self._trie.get(key)[0][0])
         return out
 
-    def _refresh_alphabet(self) -> None:
-        chars = {char for key in self._trie.keys() for char in key}
-        self._alphabet = tuple(sorted(chars))
+    def _refresh_children(self) -> None:
+        children: dict[str, set[str]] = {}
+        for key in self._trie.keys():
+            for index in range(len(key)):
+                children.setdefault(key[:index], set()).add(key[index])
+        self._children = {node: "".join(sorted(chars)) for node, chars in children.items()}
 
     def _effective_edit_distance(
         self,
@@ -116,31 +121,41 @@ class PrefixIndex:
             return min(capped, 1)
         return capped
 
-    def _edit_neighbors(self, text: str, max_distance: int) -> Iterable[tuple[str, int]]:
-        seen = {text}
-        frontier = {text}
-        for distance in range(1, max_distance + 1):
-            next_frontier: set[str] = set()
-            for item in frontier:
-                for neighbor in self._one_edit_neighbors(item):
-                    if neighbor in seen:
-                        continue
-                    seen.add(neighbor)
-                    next_frontier.add(neighbor)
-                    yield neighbor, distance
-            frontier = next_frontier
+    def _fuzzy_matches(self, text: str, max_distance: int) -> list[tuple[str, int]]:
+        """Return indexed prefixes within ``max_distance`` edits of ``text``.
 
-    def _one_edit_neighbors(self, text: str) -> Iterable[str]:
+        Walks the prefix trie depth-first while maintaining a row of the optimal string
+        alignment (Damerau-Levenshtein with adjacent transpositions) distance table, and
+        prunes any branch whose best achievable distance already exceeds the budget. Only
+        prefixes that actually exist in the index are visited, so the cost scales with the
+        size of the matching neighbourhood rather than with ``len(text) * alphabet**distance``.
+        """
         length = len(text)
-        for index in range(length):
-            yield text[:index] + text[index + 1 :]
-        for index in range(length - 1):
-            if text[index] != text[index + 1]:
-                yield text[:index] + text[index + 1] + text[index] + text[index + 2 :]
-        for index in range(length):
-            for char in self._alphabet:
-                if char != text[index]:
-                    yield text[:index] + char + text[index + 1 :]
-        for index in range(length + 1):
-            for char in self._alphabet:
-                yield text[:index] + char + text[index:]
+        first_row = list(range(length + 1))
+        matches: list[tuple[str, int]] = []
+        children = self._children
+        # Stack entries: (node, current row, previous row, last character of node).
+        stack: list[tuple[str, list[int], list[int] | None, str]] = [("", first_row, None, "")]
+        while stack:
+            node, row, prev_row, last_char = stack.pop()
+            for char in children.get(node, ""):
+                new_row = [row[0] + 1]
+                for column in range(1, length + 1):
+                    cost = 0 if text[column - 1] == char else 1
+                    value = min(new_row[column - 1] + 1, row[column] + 1, row[column - 1] + cost)
+                    if (
+                        prev_row is not None
+                        and column > 1
+                        and text[column - 1] == last_char
+                        and text[column - 2] == char
+                    ):
+                        value = min(value, prev_row[column - 2] + 1)
+                    new_row.append(value)
+                if min(new_row) > max_distance:
+                    continue
+                child = node + char
+                final = new_row[length]
+                if 0 < final <= max_distance:
+                    matches.append((child, final))
+                stack.append((child, new_row, row, char))
+        return matches

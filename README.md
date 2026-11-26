@@ -6,7 +6,14 @@
 
 Local, typo-tolerant autocomplete for Python apps.
 
-Turn your own text, PDFs, and DOCX files into fast local suggestions with a compact prefix index, fuzzy prefix recovery, and a local Kneser-Ney scorer.
+It learns completions from the text you already have (docs, help articles, product names, transcripts): a compact prefix index, typo-tolerant prefix matching, and a small local language model that predicts how a query continues. The only dependency is `marisa-trie`.
+
+```python
+from query_autocomplete import Autocomplete
+
+index = Autocomplete.create(["how to build a deck", "how to build a desk", "how to bake bread"])
+index.suggest("how to biuld")   # typo-tolerant: ['how to build', 'how to build a deck', ...]
+```
 
 Use it when you want autocomplete without running Elasticsearch, Meilisearch, Algolia, Typesense, or another search service.
 
@@ -82,13 +89,15 @@ It is probably not the right tool when you need:
 - hosted multi-tenant search infrastructure
 - semantic/vector search as the primary retrieval model
 
+Text in any script works (accented Latin, Cyrillic, Greek, CJK, Devanagari, Thai, ...). Words are split on whitespace and punctuation, so for languages written without spaces, such as Chinese, Japanese or Thai, a "word" is a whole unspaced run of text rather than a dictionary word.
+
 ## Install
 
 ```bash
 pip install query-autocomplete
 ```
 
-PDF and DOCX readers are included in the base install. Optional chunking support is available for pysbd sentence segmentation:
+The only runtime dependency is `marisa-trie`. Optional sentence chunking support is available through pysbd:
 
 ```bash
 pip install "query-autocomplete[chunking]"
@@ -113,19 +122,24 @@ print(index.suggest("how to biuld", topk=5))
 
 That is the core experience: give it text, create an in-memory autocomplete, ask for suggestions.
 
-You can also pass file paths directly. `.txt`, `.pdf`, and `.docx` inputs are supported in the base package:
+Plain strings work too, and so does any iterable, including a generator, so a large corpus can be streamed in:
 
 ```python
-from pathlib import Path
 from query_autocomplete import Autocomplete
 
-index = Autocomplete.create([
-    Path("docs/handbook.pdf"),
-    Path("docs/release-notes.docx"),
-    Path("docs/faq.txt"),
-])
+with open("faq.txt", encoding="utf-8") as f:
+    index = Autocomplete.create(line for line in f)
 
 print(index.suggest("install", topk=5))
+```
+
+`pathlib.Path` objects pointing at plain-text files (`.txt`, `.md`, `.rst`, `.csv`, ...) are read directly. The library does not parse PDFs or Word files: extract the text with the tool you already use and pass it in as strings. For example, with `pypdf`:
+
+```python
+from pypdf import PdfReader
+
+pages = [page.extract_text() or "" for page in PdfReader("handbook.pdf").pages]
+index = Autocomplete.create(pages)
 ```
 
 ## Slightly Bigger In-Memory Example
@@ -352,7 +366,7 @@ Autocomplete.create(
 Path rules:
 
 - `index.save()`
-  Auto-creates a managed folder under `.query_autocomplete_artifacts/`
+  Auto-creates a managed folder under `.query_autocomplete_artifacts/` and returns its path
 
 - `index.save("docs-v1")`
   Saves to `.query_autocomplete_artifacts/docs-v1/`
@@ -398,11 +412,20 @@ print(store.suggest("how to bui", topk=5))
 
 `AdaptiveStore` rebuilds the serving index when documents change. For production-style apps, call `store.warm()` during startup or after ingestion so the first real user request does not pay that cost.
 
+If documents change while the app is serving traffic, open the store with `background_rebuild=True`. Queries then keep being answered from the previous index while the new one compiles on a background thread, instead of waiting for the rebuild:
+
+```python
+store = AdaptiveStore.open("sqlite:///autocomplete.sqlite3", background_rebuild=True)
+```
+
+The trade-off is that suggestions can lag behind the latest `add_documents(...)` / `remove_document(...)` for as long as the rebuild takes. The very first build, when there is no previous index to serve, is still synchronous.
+
 Supported store URLs today:
 
 - `sqlite:///autocomplete.sqlite3`
 - `sqlite:////absolute/path/autocomplete.sqlite3`
 - a plain path like `"./autocomplete.sqlite3"`
+- `":memory:"` (or `sqlite:///:memory:`) for a throwaway store that lives as long as the `AdaptiveStore` object
 
 Serving a SQLite-backed autocomplete from FastAPI:
 
@@ -618,12 +641,14 @@ Most useful knobs:
 
 Phrase quality options are build-time settings. Changing them requires rebuilding the index or adaptive serving artifact.
 
-Runtime quality options are serving-time settings. You can override them per call:
+Runtime quality options are serving-time settings. You can override them per call by passing a modified `SuggestConfig`:
 
 ```python
+from dataclasses import replace
+
 results = index.suggest(
     "how to build ",
-    collapse_prefix_ladders=False,
+    suggest_config=replace(index.suggest_config, collapse_prefix_ladders=False),
 )
 ```
 

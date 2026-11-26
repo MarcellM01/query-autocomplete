@@ -1,6 +1,6 @@
 # query-autocomplete User Guide
 
-`query-autocomplete` builds fast local autocomplete suggestions from your own text, PDFs, and DOCX files. Use it for search boxes, command palettes, document title completion, and typo-tolerant prefix search without running Elasticsearch, Meilisearch, Algolia, Typesense, or another search server.
+`query-autocomplete` builds fast local autocomplete suggestions from your own text. Use it for search boxes, command palettes, document title completion, and typo-tolerant prefix search without running Elasticsearch, Meilisearch, Algolia, Typesense, or another search server.
 
 ## Install
 
@@ -8,7 +8,7 @@
 pip install query-autocomplete
 ```
 
-PDF and DOCX readers are included in the base install. Optional sentence chunking support is available with:
+The only runtime dependency is `marisa-trie`. Optional sentence chunking support is available with:
 
 ```bash
 pip install "query-autocomplete[chunking]"
@@ -85,19 +85,24 @@ print(index.suggest("how to biuld", topk=5))
 
 `suggest(...)` returns a plain `list[str]`.
 
-You can also pass file paths directly. `.txt`, `.pdf`, and `.docx` inputs are supported in the base package:
+Plain strings work too, and so does any iterable, including a generator, so a large corpus can be streamed in:
 
 ```python
-from pathlib import Path
 from query_autocomplete import Autocomplete
 
-index = Autocomplete.create([
-    Path("docs/handbook.pdf"),
-    Path("docs/release-notes.docx"),
-    Path("docs/faq.txt"),
-])
+with open("faq.txt", encoding="utf-8") as f:
+    index = Autocomplete.create(line for line in f)
 
 print(index.suggest("install", topk=5))
+```
+
+`pathlib.Path` objects pointing at plain-text files (`.txt`, `.md`, `.rst`, `.csv`, ...) are read directly. The library does not parse PDFs or Word files: extract the text with the tool you already use and pass it in as strings. For example, with `pypdf`:
+
+```python
+from pypdf import PdfReader
+
+pages = [page.extract_text() or "" for page in PdfReader("handbook.pdf").pages]
+index = Autocomplete.create(pages)
 ```
 
 ## Documents
@@ -172,7 +177,7 @@ print(loaded.suggest("how to bui", topk=5))
 
 Artifact path behavior:
 
-- `index.save()` writes to a managed folder under `.query_autocomplete_artifacts/`
+- `index.save()` writes to a managed folder under `.query_autocomplete_artifacts/` and returns its path (every call to `save()` returns the artifact directory as a `Path`)
 - `index.save("docs-v1")` writes to `.query_autocomplete_artifacts/docs-v1/`
 - `index.save("artifacts/docs-v1")` writes to that explicit relative path
 - `Autocomplete.load("docs-v1")` loads from the managed artifact folder
@@ -197,6 +202,8 @@ print(store.suggest("how to bui", topk=5))
 ```
 
 Each adaptive SQLite database owns one document collection. Adding documents invalidates the serving cache, which is rebuilt when needed.
+
+By default the first query after a change waits for that rebuild. Pass `background_rebuild=True` to `AdaptiveStore.open(...)` to keep answering from the previous index while the new one compiles on a background thread; suggestions may briefly miss the newest changes.
 
 Supported store paths:
 

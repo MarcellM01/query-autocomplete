@@ -7,7 +7,7 @@
 
 Local, typo-tolerant autocomplete for Python apps.
 
-`query-autocomplete` turns text, PDFs, and DOCX files into fast local suggestions with a compact prefix index, fuzzy prefix recovery, and a local scorer. It is useful when you want autocomplete without running Elasticsearch, Meilisearch, Algolia, Typesense, or another search service.
+`query-autocomplete` turns your own text into fast local suggestions with a compact prefix index, fuzzy prefix recovery, and a local scorer. It is useful when you want autocomplete without running Elasticsearch, Meilisearch, Algolia, Typesense, or another search service.
 
 Full documentation: https://query-autocomplete.readthedocs.io/en/latest/
 
@@ -84,19 +84,24 @@ print(index.suggest("how to biuld", topk=5))
 
 That is the core model: build an index from text, then ask for suggestions.
 
-You can also pass file paths directly. `.txt`, `.pdf`, and `.docx` inputs are supported in the base package:
+Plain strings work too, and so does any iterable, including a generator, so a large corpus can be streamed in:
 
 ```python
-from pathlib import Path
 from query_autocomplete import Autocomplete
 
-index = Autocomplete.create([
-    Path("docs/handbook.pdf"),
-    Path("docs/release-notes.docx"),
-    Path("docs/faq.txt"),
-])
+with open("faq.txt", encoding="utf-8") as f:
+    index = Autocomplete.create(line for line in f)
 
 print(index.suggest("install", topk=5))
+```
+
+`pathlib.Path` objects pointing at plain-text files (`.txt`, `.md`, `.rst`, `.csv`, ...) are read directly. The library does not parse PDFs or Word files: extract the text with the tool you already use and pass it in as strings. For example, with `pypdf`:
+
+```python
+from pypdf import PdfReader
+
+pages = [page.extract_text() or "" for page in PdfReader("handbook.pdf").pages]
+index = Autocomplete.create(pages)
 ```
 
 ## Use It In An App

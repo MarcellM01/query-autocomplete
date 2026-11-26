@@ -20,11 +20,13 @@ class PackagingSmokeTests(unittest.TestCase):
         self.assertTrue(hasattr(query_autocomplete, "AdaptiveStore"))
         self.assertTrue(hasattr(query_autocomplete, "Document"))
 
-    def test_package_metadata_has_base_file_readers_and_chunking_extra(self) -> None:
+    def test_package_metadata_keeps_core_dependency_free_except_marisa(self) -> None:
         pyproject = Path(__file__).resolve().parents[1] / "python-package" / "pyproject.toml"
         text = pyproject.read_text(encoding="utf-8")
-        self.assertIn('"pypdf"', text)
-        self.assertIn('"python-docx"', text)
+        dependencies = text.split("dependencies = [", 1)[1].split("]", 1)[0]
+        self.assertEqual([line.strip() for line in dependencies.strip().splitlines()], ['"marisa-trie>=1.0",'])
+        self.assertNotIn("pypdf", text)
+        self.assertNotIn("python-docx", text)
         self.assertIn("chunking = [", text)
 
     def test_python_m_cli_builds_artifact_directory(self) -> None:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import math
 import sys
 import tempfile
@@ -98,9 +100,9 @@ class RuntimeQualityTests(unittest.TestCase):
         self.assertEqual(results, [])
 
     def test_phrase_branching_uses_sliding_prefixes(self) -> None:
-        token_to_id = {"zero": 0, "one": 1, "alpha": 2, "beta": 3, "gamma": 4, "delta": 5}
-        token_lines = [["zero", "alpha", "beta", "gamma"], ["one", "alpha", "beta", "delta"]]
-        scores = _phrase_branching_score(token_to_id, {0: (2, 3, 4)}, token_lines)
+        # zero=0 one=1 alpha=2 beta=3 gamma=4 delta=5
+        id_lines = [[0, 2, 3, 4], [1, 2, 3, 5]]
+        scores = _phrase_branching_score(id_lines, {0: (2, 3, 4)})
         self.assertAlmostEqual(scores[0], math.log(3.0))
 
     def test_scorer_payload_is_persisted_and_restored(self) -> None:
@@ -270,7 +272,7 @@ class RuntimeQualityTests(unittest.TestCase):
                 "how ",
                 topk=5,
                 max_words=4,
-                collapse_prefix_ladders=False,
+                suggest_config=replace(index.suggest_config, collapse_prefix_ladders=False),
             )
         self.assertLess(len(collapsed), len(expanded))
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace as dataclass_replace
 from sys import getsizeof
 from typing import Iterable
 
+from query_autocomplete.binary_format import IncompatibleIndexError
 from query_autocomplete.builder import compile_index
 from query_autocomplete.config import BuildConfig, QualityProfile, SuggestConfig, apply_quality_profile
 from query_autocomplete.adaptive_storage import BaseStore, CompiledIndexRecord, DuplicateDocument, StoreRecord, open_store
@@ -108,11 +109,21 @@ class AdaptiveStore:
         store: BaseStore,
         *,
         record: StoreRecord | None = None,
+        background_rebuild: bool = False,
     ) -> None:
         self._store = store
         self._record = record
         self._current_index_record: CompiledIndexRecord | None = None
         self._lock = threading.RLock()
+        self._background_rebuild = bool(background_rebuild)
+        # Bumped on every document change; a background rebuild only publishes its
+        # result if no change happened while it was compiling.
+        self._generation = 0
+        # Last engine served by this store, kept so background mode can keep answering
+        # from the previous index while a rebuild runs.
+        self._last_engine: Autocomplete | None = None
+        self._rebuild_thread: threading.Thread | None = None
+        self._rebuild_error: BaseException | None = None
 
     @classmethod
     def open(
@@ -123,7 +134,15 @@ class AdaptiveStore:
         suggest_config: SuggestConfig | None = None,
         quality_profile: QualityProfile = "balanced",
         phrase_min_count: int | None = None,
+        background_rebuild: bool = False,
     ) -> AdaptiveStore:
+        """Open (or create) a document store at ``store_url``.
+
+        With ``background_rebuild=True``, a query that arrives after documents changed keeps
+        being answered from the previous index while the new one compiles on a background
+        thread, instead of blocking until the rebuild finishes. Results can briefly miss
+        the newest changes. The very first build (no previous index) is always synchronous.
+        """
         store = open_store(store_url)
         store.create_schema()
         build, suggest = apply_quality_profile(
@@ -138,7 +157,7 @@ class AdaptiveStore:
             record.build_config != build or record.suggest_config != suggest
         ):
             raise ValueError("Adaptive store already exists with a different config.")
-        return cls(store, record=record)
+        return cls(store, record=record, background_rebuild=background_rebuild)
 
     @classmethod
     def open_or_create(
@@ -149,6 +168,7 @@ class AdaptiveStore:
         suggest_config: SuggestConfig | None = None,
         quality_profile: QualityProfile = "balanced",
         phrase_min_count: int | None = None,
+        background_rebuild: bool = False,
     ) -> AdaptiveStore:
         return cls.open(
             store_url,
@@ -156,6 +176,7 @@ class AdaptiveStore:
             suggest_config=suggest_config,
             quality_profile=quality_profile,
             phrase_min_count=phrase_min_count,
+            background_rebuild=background_rebuild,
         )
 
     @classmethod
@@ -209,6 +230,8 @@ class AdaptiveStore:
                 self._store.clear_current_index()
                 self._record = self._store.load_record()
                 self._current_index_record = None
+                self._generation += 1
+                self._last_engine = None
                 self._invalidate_cached_engines()
                 return DeleteResult(deleted_count=result.deleted_count)
             self._record = self._store.load_record()
@@ -228,6 +251,8 @@ class AdaptiveStore:
             self._store.reset(build_config=self._build_config(), suggest_config=self._suggest_config())
             self._record = self._store.load_record()
             self._current_index_record = None
+            self._generation += 1
+            self._last_engine = None
             self._invalidate_cached_engines()
 
     def delete(self) -> None:
@@ -238,6 +263,7 @@ class AdaptiveStore:
             target_store_url,
             build_config=self._build_config(),
             suggest_config=self._suggest_config(),
+            background_rebuild=self._background_rebuild,
         )
         migrated.add_documents(self.list_documents())
         return migrated
@@ -248,8 +274,6 @@ class AdaptiveStore:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         suggest_config: SuggestConfig | None = None,
         reranker: BaseReranker | None = None,
     ) -> list[str]:
@@ -257,8 +281,6 @@ class AdaptiveStore:
             text,
             topk=topk,
             max_words=max_words,
-            length_bias=length_bias,
-            collapse_prefix_ladders=collapse_prefix_ladders,
             reranker=reranker,
         )
 
@@ -268,8 +290,6 @@ class AdaptiveStore:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         suggest_config: SuggestConfig | None = None,
         reranker: BaseReranker | None = None,
     ):
@@ -277,8 +297,6 @@ class AdaptiveStore:
             text,
             topk=topk,
             max_words=max_words,
-            length_bias=length_bias,
-            collapse_prefix_ladders=collapse_prefix_ladders,
             reranker=reranker,
         )
 
@@ -308,13 +326,81 @@ class AdaptiveStore:
 
     def _compiled_engine(self) -> Autocomplete | None:
         with self._lock:
-            return self._compiled_engine_unlocked()
+            if self._background_rebuild:
+                if self._rebuild_error is not None:
+                    # A background rebuild failed: rebuild synchronously below so the
+                    # error reaches the caller instead of being retried on every query.
+                    self._rebuild_error = None
+                elif (
+                    self._record is not None
+                    and self._current_index_record is None
+                    and self._last_engine is not None
+                ):
+                    self._start_background_rebuild_locked()
+                    return self._last_engine
+            engine = self._compiled_engine_unlocked()
+            if engine is not None:
+                self._last_engine = engine
+            return engine
+
+    def _start_background_rebuild_locked(self) -> None:
+        if self._rebuild_thread is not None:
+            return
+        thread = threading.Thread(
+            target=self._background_rebuild_worker,
+            name="query-autocomplete-rebuild",
+            daemon=True,
+        )
+        self._rebuild_thread = thread
+        thread.start()
+
+    def _background_rebuild_worker(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if self._record is None or self._current_index_record is not None:
+                        return
+                    generation = self._generation
+                    record = self._record
+                documents = self._store.fetch_all_documents().documents
+                if not documents:
+                    return
+                # Compile without holding the lock so queries keep being served.
+                t0 = time.perf_counter()
+                compiled, _prefix_index, build_stats = compile_index(
+                    documents,
+                    build_config=record.build_config,
+                    suggest_config=record.suggest_config,
+                )
+                compile_ms = int((time.perf_counter() - t0) * 1000)
+                with self._lock:
+                    if generation != self._generation:
+                        continue  # documents changed while compiling; start over
+                    self._current_index_record = self._publish_compiled_index_locked(
+                        compiled, build_stats=build_stats, compile_ms=compile_ms
+                    )
+                    engine = self._compiled_engine_unlocked()
+                    if engine is not None:
+                        self._last_engine = engine
+                    return
+        except BaseException as exc:  # noqa: BLE001 - surfaced on the next query
+            with self._lock:
+                self._rebuild_error = exc
+        finally:
+            with self._lock:
+                self._rebuild_thread = None
 
     def _compiled_engine_unlocked(self) -> Autocomplete | None:
         if self._record is None:
             return None
         if self._current_index_record is None:
-            current_index = self._store.load_current_index_record()
+            try:
+                current_index = self._store.load_current_index_record()
+            except IncompatibleIndexError:
+                # The stored compiled index is only a cache of the documents; one written by
+                # an incompatible version is discarded and rebuilt from them.
+                self._store.clear_current_index()
+                current_index = None
             if current_index is None:
                 current_index = self._rebuild_if_documents_exist()
                 if current_index is None:
@@ -354,19 +440,24 @@ class AdaptiveStore:
             suggest_config=self._record.suggest_config,
         )
         compile_ms = int((time.perf_counter() - t0) * 1000)
+        return self._publish_compiled_index_locked(compiled, build_stats=build_stats, compile_ms=compile_ms)
 
+    def _publish_compiled_index_locked(self, compiled, *, build_stats, compile_ms: int) -> CompiledIndexRecord:
         record = self._store.replace_current_index(self._record, compiled=compiled)
         self._record = self._store.load_record()
         self._invalidate_cached_engines(compiled_index_id=record.compiled_index_id)
 
-        warmup = Autocomplete._from_compiled(
+        engine = Autocomplete._from_compiled(
             compiled,
             build_config=record.build_config,
             suggest_config=record.suggest_config,
         )
         t1 = time.perf_counter()
-        warmup.suggest("a", topk=3)
+        engine.suggest("a", topk=3)
         sample_suggest_ms = int((time.perf_counter() - t1) * 1000)
+        # Serve this freshly built engine directly instead of re-reading the blobs we just wrote.
+        with _ENGINE_CACHE_LOCK:
+            _ENGINE_CACHE.put((self._store.cache_key(), record.compiled_index_id), engine)
 
         self._store.insert_build_history(
             doc_count=build_stats.doc_count,
@@ -387,6 +478,7 @@ class AdaptiveStore:
             self._store.clear_current_index()
             self._record = self._store.load_record()
         self._current_index_record = None
+        self._generation += 1
         self._invalidate_cached_engines()
 
     def _invalidate_cached_engines(self, *, compiled_index_id: int | None = None) -> None:
@@ -416,8 +508,6 @@ class AdaptiveAutocomplete:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         reranker: BaseReranker | None = None,
     ) -> list[str]:
         engine = self._store._compiled_engine()
@@ -427,8 +517,6 @@ class AdaptiveAutocomplete:
             text,
             topk=topk,
             max_words=max_words,
-            length_bias=length_bias,
-            collapse_prefix_ladders=collapse_prefix_ladders,
             suggest_config=self._suggest_config,
             reranker=reranker,
         )
@@ -439,8 +527,6 @@ class AdaptiveAutocomplete:
         *,
         topk: int | None = None,
         max_words: int | None = None,
-        length_bias: float | None = None,
-        collapse_prefix_ladders: bool | None = None,
         reranker: BaseReranker | None = None,
     ):
         engine = self._store._compiled_engine()
@@ -450,8 +536,6 @@ class AdaptiveAutocomplete:
             text,
             topk=topk,
             max_words=max_words,
-            length_bias=length_bias,
-            collapse_prefix_ladders=collapse_prefix_ladders,
             suggest_config=self._suggest_config,
             reranker=reranker,
         )
