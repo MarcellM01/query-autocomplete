@@ -91,6 +91,13 @@ class BuildConfig:
     # If the line count is below this, segment-frequency rules are skipped (unigram rules only).
     # Protects tiny corpora and unit tests. Set to 0 to always apply segment rules when they apply.
     vocab_prune_line_count_to_apply_df: int = 5_000
+    # Documents added after the base index was built go into a small "live" segment that
+    # is recompiled on every add. Once it holds more than this many words it is frozen and
+    # a fresh live segment starts, so a single add never recompiles more than this.
+    live_segment_max_words: int = 20_000
+    # Frozen segments wait for a background compaction to fold them into the base. If more
+    # than this many pile up (compaction cannot keep up), they are merged with each other.
+    max_frozen_segments: int = 4
     normalization: NormalizationConfig = field(default_factory=NormalizationConfig)
 
     def __post_init__(self) -> None:
@@ -104,6 +111,8 @@ class BuildConfig:
             "top_next_phrases",
             "phrase_min_count",
             "phrase_min_doc_freq",
+            "live_segment_max_words",
+            "max_frozen_segments",
         ):
             _require_int(name, field_name, getattr(self, field_name), minimum=1)
         _require_int(name, "phrase_max_len", self.phrase_max_len, minimum=2)

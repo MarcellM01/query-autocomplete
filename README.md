@@ -331,6 +331,31 @@ Each diagnostic includes:
 
 `suggest(...)` still returns plain `list[str]`; diagnostics are only returned by `inspect(...)`.
 
+## Adding And Removing Documents
+
+An index can keep growing after it is built. New documents are searchable as soon as `add_documents` returns:
+
+```python
+index = Autocomplete.create([
+    Document(text="how to build a deck", doc_id="deck"),
+    Document(text="how to build a desk", doc_id="desk"),
+])
+
+index.add_documents([Document(text="how to bake sourdough bread", doc_id="bread")])
+index.suggest("how to ba")      # ['how to bake']
+
+index.remove_document("bread")             # gone from suggestions shortly
+index.remove_document("deck", wait=True)   # gone when this returns
+```
+
+Removal is by `doc_id`, so give documents an id if you will want to remove them.
+
+How it works: the index is a large *base* plus a small *live* segment for documents added since the base was built. An add recompiles only the live segment, so it costs milliseconds no matter how big the base is (about 65 ms for 20 documents on a 270k-word base). Once the live segment passes `BuildConfig.live_segment_max_words` (20k by default) it is frozen, and a background thread folds it into a new base. Queries never wait for any of this and are safe to run from many threads during adds.
+
+Rankings from base + live closely match a full rebuild (the full rebuild's top suggestion is in the merged top 5 about 98% of the time), and queries are a little slower while a live segment exists (p50 about 6 ms instead of 4.6 ms on the corpus above). Call `index.compact()` to fold everything into one base right away.
+
+Removing a document that is still in the live segment takes effect immediately. If it is already in the base, it disappears once the background compaction rebuilds the base; pass `wait=True` to block until then, for example when deleting personal data. `save()` never writes the content of removed documents.
+
 ## Persistence Helpers
 
 If you want to keep a compiled autocomplete index around and load it later, you can save it as an artifact. This is a persistence helper, not the main `Autocomplete` mental model.
@@ -377,7 +402,7 @@ Path rules:
 - `Autocomplete.load("docs-v1")`
   Loads from the managed artifact folder
 
-This is persistence for a compiled serving artifact, not a mutable document database.
+A saved index stores its source documents next to the compiled files (`documents.jsonl`), so a loaded index can keep growing with `add_documents` / `remove_document` and be imported into an `AdaptiveStore`.
 
 ## Database Model
 
@@ -410,15 +435,7 @@ store.warm()
 print(store.suggest("how to bui", topk=5))
 ```
 
-`AdaptiveStore` rebuilds the serving index when documents change. For production-style apps, call `store.warm()` during startup or after ingestion so the first real user request does not pay that cost.
-
-If documents change while the app is serving traffic, open the store with `background_rebuild=True`. Queries then keep being answered from the previous index while the new one compiles on a background thread, instead of waiting for the rebuild:
-
-```python
-store = AdaptiveStore.open("sqlite:///autocomplete.sqlite3", background_rebuild=True)
-```
-
-The trade-off is that suggestions can lag behind the latest `add_documents(...)` / `remove_document(...)` for as long as the rebuild takes. The very first build, when there is no previous index to serve, is still synchronous.
+`AdaptiveStore` uses the same base + live segments as `Autocomplete` (see [Adding And Removing Documents](#adding-and-removing-documents)): added documents are searchable immediately, and compacted bases are persisted to the database by the background compaction. Reopening a store loads the persisted base and only compiles documents added after it. Call `store.warm()` during startup so the first real user request does not pay the load.
 
 Supported store URLs today:
 
@@ -475,14 +492,15 @@ So these are both rejected inside one database:
 - same `doc_id` with different content
 - same content with a different `doc_id`
 
-Ingesting documents automatically invalidates the serving cache, which is rebuilt on demand the next time you query.
+Ingested documents are searchable as soon as `add_documents` returns.
 
 ### Delete a document
 
 In adaptive stores, `doc_id` is the public document identity.
 
 ```python
-store.remove_document("deck")
+store.remove_document("deck")              # eventually gone from suggestions
+store.remove_document("desk", wait=True)   # gone when this returns
 ```
 
 ### List documents
@@ -552,7 +570,7 @@ store = AdaptiveStore.open("sqlite:///adaptive.sqlite3")
 store.add_documents(engine.export_documents())
 ```
 
-An autocomplete loaded from `Autocomplete.load(...)` cannot be imported into an adaptive store, because artifact files are for serving and do not retain the full source-document provenance needed for mutable retraining.
+This also works for an autocomplete loaded with `Autocomplete.load(...)`, since saved indexes keep their source documents.
 
 ## Config
 

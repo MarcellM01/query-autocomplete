@@ -113,7 +113,7 @@ class RuntimeQualityTests(unittest.TestCase):
                 index = Autocomplete.create(docs)
                 index.save(artifact_dir)
                 self.assertTrue((artifact_dir / SCORER_FILENAME).exists())
-                self.assertEqual(index._compiled.scorer_payload["type"], "interpolated_kneser_ney")  # type: ignore[union-attr]
+                self.assertEqual(index._base.compiled.scorer_payload["type"], "interpolated_kneser_ney")  # type: ignore[union-attr]
                 loaded = Autocomplete.load(artifact_dir)
                 self.assertEqual(index.suggest("how to bui", topk=5), loaded.suggest("how to bui", topk=5))
                 self.assertEqual(index.suggest("how to biuld", topk=5), loaded.suggest("how to biuld", topk=5))

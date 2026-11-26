@@ -12,7 +12,8 @@ compiled index from the stored documents automatically.
   removed; `marisa-trie` is now the only runtime dependency. Extract text with the tool
   you already use and pass strings in. `pathlib.Path` inputs still work for plain-text
   files (`.txt`, `.md`, `.rst`, `.csv`, ...).
-- **New index format (v3).** Saved indexes from 0.1.x are rejected with a clear error.
+- **New index format (v4).** Saved indexes from 0.1.x are rejected with a clear error.
+  Saved indexes now include their source documents (`documents.jsonl`).
 - **Unicode tokenizer.** Words from any script are kept whole (`café`, `москва`, `नमस्ते`),
   where 0.1.x dropped every non-ASCII letter.
 - `suggest()` / `inspect()` no longer take `length_bias=` or `collapse_prefix_ladders=`;
@@ -26,8 +27,14 @@ compiled index from the stored documents automatically.
 
 ### New
 
-- `AdaptiveStore.open(..., background_rebuild=True)`: keep answering from the previous index
-  while a new one compiles on a background thread.
+- **Incremental adds.** `Autocomplete.add_documents(...)` and `AdaptiveStore.add_documents(...)`
+  make new documents searchable immediately by recompiling only a small live segment
+  (milliseconds, independent of index size); a background compaction folds it into the
+  base. `remove_document(doc_id, wait=False)` is eventually consistent for old content,
+  `wait=True` blocks until it is gone. `compact()` and `segment_count` are new, and
+  `BuildConfig` gains `live_segment_max_words` and `max_frozen_segments`.
+- Reopening an `AdaptiveStore` reuses its persisted base and compiles only newer documents.
+- Loaded indexes can keep growing and can be imported into an `AdaptiveStore`.
 - `":memory:"` and `sqlite:///:memory:` stores now work.
 - `Autocomplete.save()` returns the directory it wrote to.
 - `Autocomplete.build_config` and `Autocomplete.suggest_config` properties.

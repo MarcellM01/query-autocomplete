@@ -14,6 +14,8 @@ from pathlib import Path
 
 from query_autocomplete.artifacts import resolve_artifact_directory
 from query_autocomplete.binary_format import (
+    DOCUMENTS_FILENAME,
+    encode_documents_jsonl,
     CONTEXT_GRAPH_FILENAME,
     MANIFEST_FILENAME,
     PHRASE_LEXICON_FILENAME,
@@ -98,6 +100,7 @@ def write_compiled_index(
     *,
     prefix_index: PrefixIndex,
     output_dir: str | Path,
+    documents: list[tuple[Document, bool]] | None = None,
 ) -> None:
     """Write the index files to ``output_dir`` atomically.
 
@@ -127,6 +130,7 @@ def write_compiled_index(
         write_context_graph(staging_dir / CONTEXT_GRAPH_FILENAME, compiled.context_edges)
         write_serve_scores(staging_dir / SERVE_SCORES_FILENAME, compiled.serve_scores)
         write_scorer_payload(staging_dir / SCORER_FILENAME, compiled.scorer_payload)
+        (staging_dir / DOCUMENTS_FILENAME).write_bytes(encode_documents_jsonl(documents or []))
         # The manifest goes last: a directory without one is never treated as an index.
         write_manifest(staging_dir / MANIFEST_FILENAME, compiled.metadata)
         _swap_directory_into_place(staging_dir, artifact_dir)
@@ -218,6 +222,7 @@ def compile_index(
         config={"build": asdict(build_config), "suggest": asdict(suggest_config)},
         metadata={
             "vocab_size": len(vocab),
+            "token_count": tok_post,
             "phrase_count": len(phrase_entries),
             "prefix_count": len(prefix_to_block),
             "context_count": len(context_edges),

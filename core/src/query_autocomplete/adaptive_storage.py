@@ -105,6 +105,7 @@ class DocumentInsertResult:
     inserted_count: int
     duplicate_doc_ids: tuple[str, ...]
     duplicate_texts: tuple[DuplicateDocument, ...]
+    inserted: tuple[Document, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,7 +122,10 @@ class BaseStore(Protocol):
     def insert_documents(self, documents: list[Document]) -> DocumentInsertResult: ...
     def delete_document(self, doc_id: str) -> DocumentDeleteResult: ...
     def fetch_all_documents(self) -> StoredDocuments: ...
-    def replace_current_index(self, record: StoreRecord, *, compiled: BinaryIndexData) -> CompiledIndexRecord: ...
+    def fetch_documents_with_seq(self) -> list[tuple[int, Document]]: ...
+    def replace_current_index(
+        self, record: StoreRecord, *, compiled: BinaryIndexData, store_info: dict[str, Any] | None = None
+    ) -> CompiledIndexRecord: ...
     def clear_current_index(self) -> None: ...
     def load_current_index_record(self) -> CompiledIndexRecord | None: ...
     def load_compiled_index_binary(self, compiled_index_id: int) -> BinaryIndexData: ...
@@ -274,6 +278,7 @@ class SQLiteSqlStore:
         duplicate_doc_ids: list[str] = []
         duplicate_texts: list[DuplicateDocument] = []
         inserted = 0
+        inserted_documents: list[Document] = []
         with self._connect() as conn:
             for document in documents:
                 if document.doc_id is None:
@@ -285,6 +290,7 @@ class SQLiteSqlStore:
                         (document.doc_id, content_md5, document.text, _utcnow_iso()),
                     )
                     inserted += 1
+                    inserted_documents.append(document)
                 except sqlite3.IntegrityError:
                     existing_doc_id = conn.execute(
                         "SELECT doc_id, content_md5 FROM documents WHERE doc_id = ? LIMIT 1",
@@ -308,7 +314,12 @@ class SQLiteSqlStore:
                             doc_id=str(existing_content["doc_id"]),
                             text_preview=str(existing_content["raw_text"])[:100],
                         ))
-        return DocumentInsertResult(inserted_count=inserted, duplicate_doc_ids=tuple(duplicate_doc_ids), duplicate_texts=tuple(duplicate_texts))
+        return DocumentInsertResult(
+            inserted_count=inserted,
+            duplicate_doc_ids=tuple(duplicate_doc_ids),
+            duplicate_texts=tuple(duplicate_texts),
+            inserted=tuple(inserted_documents),
+        )
 
     def delete_document(self, doc_id: str) -> DocumentDeleteResult:
         with self._connect() as conn:
@@ -329,8 +340,24 @@ class SQLiteSqlStore:
             count=len(rows),
         )
 
-    def replace_current_index(self, record: StoreRecord, *, compiled: BinaryIndexData) -> CompiledIndexRecord:
+    def fetch_documents_with_seq(self) -> list[tuple[int, Document]]:
+        """All documents with their insertion sequence number, oldest first."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT id, doc_id, raw_text FROM documents ORDER BY id").fetchall()
+        return [(int(row["id"]), Document(text=str(row["raw_text"]), doc_id=str(row["doc_id"]))) for row in rows]
+
+    def replace_current_index(
+        self, record: StoreRecord, *, compiled: BinaryIndexData, store_info: dict[str, Any] | None = None
+    ) -> CompiledIndexRecord:
+        """Make ``compiled`` the store's base index.
+
+        ``store_info`` (which documents the index covers) is kept in the manifest so a
+        reopened store knows which documents still need to go into a live segment.
+        """
         scorer_payload: dict[str, Any] = dict(compiled.scorer_payload or {})
+        manifest = dict(compiled.metadata)
+        if store_info is not None:
+            manifest["store"] = dict(store_info)
         blobs = _serialize_compiled_index_blobs(compiled)
         with self._connect() as conn:
             current_index_id = conn.execute("SELECT current_index_id FROM store_metadata WHERE id = 1").fetchone()
@@ -341,7 +368,7 @@ class SQLiteSqlStore:
                 (
                     json.dumps(asdict(record.build_config), sort_keys=True),
                     json.dumps(asdict(record.suggest_config), sort_keys=True),
-                    encode_manifest_text(compiled.metadata),
+                    encode_manifest_text(manifest),
                     _coerce_float(scorer_payload.get("discount", 0.75)),
                     blobs[VOCAB_STRINGS_FILENAME],
                     blobs[VOCAB_BIN_FILENAME],

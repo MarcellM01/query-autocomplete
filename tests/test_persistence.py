@@ -55,7 +55,7 @@ class PersistenceTests(unittest.TestCase):
                 Autocomplete.create(DOCS, build_config=build_config, suggest_config=suggest_config).save(artifact_dir)
 
                 manifest = json.loads((artifact_dir / "manifest.json").read_text(encoding="utf-8"))
-                self.assertEqual(manifest["format_version"], 3)
+                self.assertEqual(manifest["format_version"], 4)
                 self.assertTrue((artifact_dir / VOCAB_BIN_FILENAME).exists())
                 self.assertTrue((artifact_dir / TOKEN_POSTINGS_FILENAME).exists())
                 self.assertTrue((artifact_dir / PHRASE_LEXICON_FILENAME).exists())
@@ -69,12 +69,12 @@ class PersistenceTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 artifact_dir = Path(tmpdir) / "artifact"
                 engine = Autocomplete.create(docs, build_config=BuildConfig(max_context_tokens=6))
-                assert engine._compiled is not None
-                self.assertTrue(any(len(key) == 6 for key in engine._compiled.context_edges))
+                assert engine._base is not None
+                self.assertTrue(any(len(key) == 6 for key in engine._base.compiled.context_edges))
                 engine.save(artifact_dir)
                 loaded = Autocomplete.load(artifact_dir)
-                assert loaded._compiled is not None
-                self.assertTrue(any(len(key) == 6 for key in loaded._compiled.context_edges))
+                assert loaded._base is not None
+                self.assertTrue(any(len(key) == 6 for key in loaded._base.compiled.context_edges))
 
     def test_managed_and_explicit_artifact_path_resolution(self) -> None:
         with self._patched_modules():

@@ -173,7 +173,7 @@ store.warm()
 print(store.suggest("how to bui", topk=5))
 ```
 
-`AdaptiveStore` rebuilds the serving index when documents change. For production-style apps, call `store.warm()` during startup or after ingestion so the first real user request does not pay that cost.
+Added documents are searchable as soon as `add_documents` returns: only a small live segment is recompiled, and a background compaction folds it into the persisted base. `Autocomplete` works the same way (`index.add_documents(...)`, `index.remove_document(doc_id, wait=True)`). Call `store.warm()` during startup so the first real user request does not pay the load.
 
 Supported SQLite paths:
 

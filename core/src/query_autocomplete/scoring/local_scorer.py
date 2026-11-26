@@ -132,3 +132,75 @@ class LocalNgramScorer:
         discounted = max(bigram_count - self._discount, 0.0) / prev_count
         lambda_weight = (self._discount * self._unique_followers.get(prev, 0)) / prev_count
         return discounted + (lambda_weight * self._continuation_probability(token))
+
+
+class OverlayNgramScorer:
+    """Exact view of ``base`` + ``overlay`` counts without copying the base model.
+
+    Scores are identical to ``base.merge(overlay).score(...)``. Building the view costs
+    time proportional to the (small) overlay only, which is what makes adding documents to
+    a live segment cheap: the big base model is shared, never rebuilt or copied.
+    """
+
+    def __init__(self, base: LocalNgramScorer, overlay: LocalNgramScorer) -> None:
+        self._base = base
+        self._overlay = overlay
+        self._discount = base._discount
+        base_u, base_b = base._u, base._b
+        over_u, over_b = overlay._u, overlay._b
+        base_total = sum(base_u.values())
+        over_total = sum(over_u.values())
+        self._total_unigrams = (base_total + over_total) or 1
+        self._vocab_size = max(len(base_u) + sum(1 for token in over_u if token not in base_u), 1)
+        # Distinct-follower / distinct-predecessor counts only change for bigrams the base
+        # has never seen, so only those need an adjustment on top of the base numbers.
+        extra_followers: dict[str, int] = defaultdict(int)
+        extra_predecessors: dict[str, int] = defaultdict(int)
+        new_bigrams = 0
+        for left, right in over_b:
+            if (left, right) not in base_b:
+                extra_followers[left] += 1
+                extra_predecessors[right] += 1
+                new_bigrams += 1
+        self._extra_followers = dict(extra_followers)
+        self._extra_predecessors = dict(extra_predecessors)
+        self._unique_bigram_count = max(len(base_b) + new_bigrams, 1)
+
+    def score(self, text: str) -> float:
+        tokens = [token for token in text.lower().split() if token]
+        if not tokens:
+            return 0.0
+        total = 0.0
+        for index, token in enumerate(tokens):
+            if index == 0:
+                probability = self._unigram_probability(token)
+            else:
+                probability = self._bigram_probability(tokens[index - 1], token)
+            total += math.log(probability + 1e-12)
+        return total
+
+    def _unigram_count(self, token: str) -> int:
+        return self._base._u.get(token, 0) + self._overlay._u.get(token, 0)
+
+    def _unigram_probability(self, token: str) -> float:
+        count = self._unigram_count(token)
+        if count <= 0:
+            return 1.0 / (self._total_unigrams + self._vocab_size)
+        return count / self._total_unigrams
+
+    def _continuation_probability(self, token: str) -> float:
+        count = self._base._continuation_counts.get(token, 0) + self._extra_predecessors.get(token, 0)
+        if count <= 0:
+            return 1.0 / (self._unique_bigram_count + self._vocab_size)
+        return count / self._unique_bigram_count
+
+    def _bigram_probability(self, prev: str, token: str) -> float:
+        prev_count = self._unigram_count(prev)
+        if prev_count <= 0:
+            return self._continuation_probability(token)
+        key = (prev, token)
+        bigram_count = self._base._b.get(key, 0) + self._overlay._b.get(key, 0)
+        discounted = max(bigram_count - self._discount, 0.0) / prev_count
+        followers = self._base._unique_followers.get(prev, 0) + self._extra_followers.get(prev, 0)
+        lambda_weight = (self._discount * followers) / prev_count
+        return discounted + (lambda_weight * self._continuation_probability(token))

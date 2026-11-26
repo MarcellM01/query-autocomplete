@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+
 from query_autocomplete.config import BuildConfig, SuggestConfig
 from query_autocomplete.generation.beam import beam_generate
 from query_autocomplete.indexing.prefix_index import PrefixIndex
@@ -13,7 +15,7 @@ from query_autocomplete.models import (
     SuggestionDiagnostic,
 )
 from query_autocomplete.preprocessing.preprocess import tokenize_text
-from query_autocomplete.scoring.local_scorer import LocalNgramScorer
+from query_autocomplete.scoring.local_scorer import LocalNgramScorer, OverlayNgramScorer
 
 _REDUNDANT_CONTEXT_WINDOW = 3
 _FUZZY_PREFIX_PRIOR_PENALTY = 0.75
@@ -27,6 +29,7 @@ class RuntimeIndex:
         build_config: BuildConfig,
         suggest_config: SuggestConfig,
         prefix_index: PrefixIndex | None = None,
+        scorer: LocalNgramScorer | OverlayNgramScorer | None = None,
     ) -> None:
         self._data = data
         self._build_config = build_config
@@ -34,8 +37,24 @@ class RuntimeIndex:
         self._token_cache: dict[int, str] = {}
         self._prefix_index = prefix_index
         self._token_to_id = {self._decode_token(token_id): token_id for token_id in range(len(self._data.vocab_entries))}
-        self._scorer = LocalNgramScorer.from_payload(data.scorer_payload) if data.scorer_payload else LocalNgramScorer()
+        if scorer is None:
+            scorer = LocalNgramScorer.from_payload(data.scorer_payload) if data.scorer_payload else LocalNgramScorer()
+        self._scorer = scorer
         self._phrase_by_token_ids = {phrase.token_ids: phrase for phrase in self._data.phrase_entries}
+
+    def with_scorer(self, scorer: LocalNgramScorer | OverlayNgramScorer) -> RuntimeIndex:
+        """Return a view of this index that ranks with ``scorer``.
+
+        All index structures are shared, so this is O(1): a live segment can be attached
+        or replaced without re-deriving anything from the (large) base index.
+        """
+        view = copy.copy(self)
+        view._scorer = scorer
+        return view
+
+    @property
+    def scorer(self) -> LocalNgramScorer | OverlayNgramScorer:
+        return self._scorer
 
     def suggest(
         self,
@@ -416,6 +435,15 @@ class RuntimeIndex:
             steps.append(ExpansionStep(kind="token", text=self._decode_token(token_id), token_ids=(token_id,)))
             index += 1
         return tuple(steps)
+
+    def collapse_prefix_ladders(
+        self,
+        diagnostics: list[SuggestionDiagnostic],
+        *,
+        suggest_config: SuggestConfig,
+    ) -> list[SuggestionDiagnostic]:
+        """Drop suggestions that are just shorter/longer versions of a kept one."""
+        return self._collapse_prefix_ladders(diagnostics, suggest_config=suggest_config)
 
     def _collapse_prefix_ladders(
         self,

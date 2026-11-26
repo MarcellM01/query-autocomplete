@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from query_autocomplete.models import BinaryIndexData, ContextEdge, PhraseEntry, TokenPosting, VocabEntry
+from query_autocomplete.models import BinaryIndexData, ContextEdge, Document, PhraseEntry, TokenPosting, VocabEntry
 
 
 MANIFEST_FILENAME = "manifest.json"
@@ -17,9 +17,11 @@ PHRASE_LEXICON_FILENAME = "phrase_lexicon.bin"
 CONTEXT_GRAPH_FILENAME = "context_graph.bin"
 SERVE_SCORES_FILENAME = "serve_scores.bin"
 SCORER_FILENAME = "scorer.json"
+DOCUMENTS_FILENAME = "documents.jsonl"
 
-# v3 (0.2.0): Unicode tokenizer. Indexes from earlier versions are not loadable; rebuild them.
-_VERSION = 3
+# v4: Unicode tokenizer, source documents stored with the index (documents.jsonl) so a
+# loaded index can keep growing. Indexes from earlier versions are not loadable; rebuild them.
+_VERSION = 4
 TOKENIZER_NAME = "unicode_v1"
 
 
@@ -57,6 +59,7 @@ def build_manifest(*, config: dict[str, Any], metadata: dict[str, Any]) -> dict[
             "context_graph": CONTEXT_GRAPH_FILENAME,
             "serve_scores": SERVE_SCORES_FILENAME,
             "scorer": SCORER_FILENAME,
+            "documents": DOCUMENTS_FILENAME,
         },
         "metadata": metadata,
     }
@@ -453,6 +456,37 @@ def load_binary_index(base_dir: Path, *, prefix_to_block: dict[str, int]) -> Bin
         scorer_payload=read_scorer_payload(base_dir / files.get("scorer", SCORER_FILENAME)),
         metadata=manifest,
     )
+
+
+def encode_documents_jsonl(entries: list[tuple[Document, bool]]) -> bytes:
+    """One JSON object per line: text, doc_id, metadata and whether the base index holds it."""
+    lines = [
+        json.dumps(
+            {"text": document.text, "doc_id": document.doc_id, "metadata": document.metadata, "in_base": in_base},
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        for document, in_base in entries
+    ]
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def read_documents_jsonl(path: Path) -> list[tuple[Document, bool]]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing documents artifact file: {path}") from exc
+    out: list[tuple[Document, bool]] = []
+    for line_number, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+            document = Document(text=str(item["text"]), doc_id=item.get("doc_id"), metadata=dict(item.get("metadata") or {}))
+            out.append((document, bool(item.get("in_base", True))))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"Malformed documents artifact file: {path} (line {line_number})") from exc
+    return out
 
 
 def _read_required_bytes(path: Path, label: str) -> bytes:

@@ -6,27 +6,37 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace as dataclass_replace
 from sys import getsizeof
-from typing import Iterable
+from typing import Any, Iterable
 
+from query_autocomplete.adaptive_storage import BaseStore, DuplicateDocument, StoreRecord, open_store
 from query_autocomplete.binary_format import IncompatibleIndexError
-from query_autocomplete.builder import compile_index
 from query_autocomplete.config import BuildConfig, QualityProfile, SuggestConfig, apply_quality_profile
-from query_autocomplete.adaptive_storage import BaseStore, CompiledIndexRecord, DuplicateDocument, StoreRecord, open_store
 from query_autocomplete.engine import Autocomplete
 from query_autocomplete.input_types import DocumentLike, coerce_documents
-from query_autocomplete.models import Document
+from query_autocomplete.models import BinaryIndexData, Document, SuggestionDiagnostic
 from query_autocomplete.reranking.base import BaseReranker
+from query_autocomplete.segments import Segment
 
 
 _ENGINE_CACHE_LOCK = threading.Lock()
 _ENGINE_CACHE_MAX_SIZE = 8
 _ENGINE_CACHE_MAX_BYTES = 256 * 1024 * 1024
 
+# One lock per database, shared by every AdaptiveStore object opened on it in this
+# process, so concurrent writers through different objects stay ordered.
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
 
-def _compiled_index_approx_bytes(engine: Autocomplete) -> int:
-    compiled = getattr(engine, "_compiled", None)
-    if compiled is None:
-        return 0
+
+def _store_lock(cache_key: str) -> threading.RLock:
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(cache_key)
+        if lock is None:
+            lock = _STORE_LOCKS[cache_key] = threading.RLock()
+        return lock
+
+
+def _compiled_approx_bytes(compiled: BinaryIndexData) -> int:
     total = getsizeof(compiled)
     total += len(compiled.vocab_strings)
     total += sum(getsizeof(entry) for entry in compiled.vocab_entries)
@@ -38,25 +48,37 @@ def _compiled_index_approx_bytes(engine: Autocomplete) -> int:
     total += sum(getsizeof(key) + getsizeof(edges) + (len(edges) * 16) for key, edges in compiled.context_edges.items())
     total += getsizeof(compiled.prefix_to_block) + sum(len(key.encode("utf-8")) + 8 for key in compiled.prefix_to_block)
     total += getsizeof(compiled.scorer_payload) + getsizeof(compiled.metadata)
-    return max(1, total)
+    return total
+
+
+def _compiled_index_approx_bytes(engine: Any) -> int:
+    base = getattr(engine, "_base", None)
+    if base is None:
+        return 1
+    return max(1, _compiled_approx_bytes(base.compiled))
 
 
 class _EngineCache:
+    """Process-wide LRU of serving engines, keyed by database.
+
+    Engines can always be rebuilt from the database (it holds every document), so
+    evicting one only costs a reload on its next query.
+    """
+
     def __init__(self, *, max_size: int, max_bytes: int) -> None:
-        self._entries: OrderedDict[tuple[str, int], tuple[Autocomplete, int]] = OrderedDict()
+        self._entries: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
         self._max_size = max(1, int(max_size))
         self._max_bytes = max(1, int(max_bytes))
         self._bytes = 0
 
-    def get(self, key: tuple[str, int]) -> Autocomplete | None:
+    def get(self, key: Any) -> Any | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
-        engine, size = entry
         self._entries.move_to_end(key)
-        return engine
+        return entry[0]
 
-    def put(self, key: tuple[str, int], engine: Autocomplete) -> None:
+    def put(self, key: Any, engine: Any) -> None:
         old = self._entries.pop(key, None)
         if old is not None:
             self._bytes -= old[1]
@@ -65,11 +87,16 @@ class _EngineCache:
         self._bytes += size
         self._evict()
 
+    def pop(self, key: Any) -> Any | None:
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return None
+        self._bytes -= entry[1]
+        return entry[0]
+
     def invalidate(self, predicate) -> None:
-        stale_keys = [key for key in self._entries if predicate(key)]
-        for key in stale_keys:
-            _engine, size = self._entries.pop(key)
-            self._bytes -= size
+        for key in [key for key in self._entries if predicate(key)]:
+            self.pop(key)
 
     def clear(self) -> None:
         self._entries.clear()
@@ -104,26 +131,18 @@ class DeleteResult:
 
 
 class AdaptiveStore:
-    def __init__(
-        self,
-        store: BaseStore,
-        *,
-        record: StoreRecord | None = None,
-        background_rebuild: bool = False,
-    ) -> None:
+    """A persistent document collection with an autocomplete index that keeps up with it.
+
+    Documents live in SQLite. Added documents are searchable as soon as
+    :meth:`add_documents` returns; the compiled index is folded together and persisted
+    by a background compaction, and reopening the store resumes from that index plus
+    whatever was added after it.
+    """
+
+    def __init__(self, store: BaseStore, *, record: StoreRecord | None = None) -> None:
         self._store = store
         self._record = record
-        self._current_index_record: CompiledIndexRecord | None = None
-        self._lock = threading.RLock()
-        self._background_rebuild = bool(background_rebuild)
-        # Bumped on every document change; a background rebuild only publishes its
-        # result if no change happened while it was compiling.
-        self._generation = 0
-        # Last engine served by this store, kept so background mode can keep answering
-        # from the previous index while a rebuild runs.
-        self._last_engine: Autocomplete | None = None
-        self._rebuild_thread: threading.Thread | None = None
-        self._rebuild_error: BaseException | None = None
+        self._lock = _store_lock(store.cache_key())
 
     @classmethod
     def open(
@@ -134,15 +153,8 @@ class AdaptiveStore:
         suggest_config: SuggestConfig | None = None,
         quality_profile: QualityProfile = "balanced",
         phrase_min_count: int | None = None,
-        background_rebuild: bool = False,
     ) -> AdaptiveStore:
-        """Open (or create) a document store at ``store_url``.
-
-        With ``background_rebuild=True``, a query that arrives after documents changed keeps
-        being answered from the previous index while the new one compiles on a background
-        thread, instead of blocking until the rebuild finishes. Results can briefly miss
-        the newest changes. The very first build (no previous index) is always synchronous.
-        """
+        """Open (or create) a document store at ``store_url``."""
         store = open_store(store_url)
         store.create_schema()
         build, suggest = apply_quality_profile(
@@ -157,7 +169,7 @@ class AdaptiveStore:
             record.build_config != build or record.suggest_config != suggest
         ):
             raise ValueError("Adaptive store already exists with a different config.")
-        return cls(store, record=record, background_rebuild=background_rebuild)
+        return cls(store, record=record)
 
     @classmethod
     def open_or_create(
@@ -168,7 +180,6 @@ class AdaptiveStore:
         suggest_config: SuggestConfig | None = None,
         quality_profile: QualityProfile = "balanced",
         phrase_min_count: int | None = None,
-        background_rebuild: bool = False,
     ) -> AdaptiveStore:
         return cls.open(
             store_url,
@@ -176,31 +187,22 @@ class AdaptiveStore:
             suggest_config=suggest_config,
             quality_profile=quality_profile,
             phrase_min_count=phrase_min_count,
-            background_rebuild=background_rebuild,
         )
 
     @classmethod
-    def import_autocomplete(
-        cls,
-        store_url: str,
-        *,
-        engine: Autocomplete,
-    ) -> AdaptiveStore:
+    def import_autocomplete(cls, store_url: str, *, engine: Autocomplete) -> AdaptiveStore:
+        """Create a store holding the documents of an existing ``Autocomplete``."""
         documents = engine.export_documents()
-        if not documents or not getattr(engine, "_promotable_documents", False):
-            raise ValueError(
-                "Cannot promote this Autocomplete instance to SQL because no source documents are attached. "
-                "Build from source docs or export documents from an in-memory Autocomplete."
-            )
-        store = cls.open(
-            store_url,
-            build_config=engine._build_config,
-            suggest_config=engine._suggest_config,
-        )
+        if not documents:
+            raise ValueError("Cannot import an Autocomplete that has no documents.")
+        store = cls.open(store_url, build_config=engine.build_config, suggest_config=engine.suggest_config)
         store.add_documents(documents)
         return store
 
+    # ------------------------------------------------------------------ documents
+
     def add_documents(self, documents: Iterable[DocumentLike]) -> IngestResult:
+        """Store documents and make them searchable immediately."""
         with self._lock:
             eligible = [self._prepare_document(doc) for doc in coerce_documents(documents) if doc.text]
             if not eligible:
@@ -208,36 +210,38 @@ class AdaptiveStore:
             self._ensure_record()
             t0 = time.perf_counter()
             result = self._store.insert_documents(eligible)
+            if result.inserted:
+                engine = self._cached_engine()
+                if engine is not None:
+                    engine.add_documents(result.inserted)
             ingest_ms = int((time.perf_counter() - t0) * 1000)
             self._store.insert_ingest_log(attempted=len(eligible), inserted=result.inserted_count, ingest_ms=ingest_ms)
-            self._record = self._store.load_record()
-            if result.inserted_count > 0:
-                self._mark_serving_artifacts_stale()
             return IngestResult(
                 inserted_count=result.inserted_count,
                 duplicate_doc_ids=result.duplicate_doc_ids,
                 duplicate_texts=result.duplicate_texts,
             )
 
-    def remove_document(self, doc_id: str) -> DeleteResult:
+    def remove_document(self, doc_id: str, *, wait: bool = False) -> DeleteResult:
+        """Delete a document.
+
+        Recently added documents vanish from suggestions immediately; content already in
+        the compiled index vanishes once the background compaction finishes. Pass
+        ``wait=True`` to block until it is gone.
+        """
         with self._lock:
             if self._record is None:
                 return DeleteResult(deleted_count=0)
             result = self._store.delete_document(doc_id)
             if result.deleted_count == 0:
                 return DeleteResult(deleted_count=0)
-            if self._store.fetch_all_documents().count == 0:
-                self._store.clear_current_index()
-                self._record = self._store.load_record()
-                self._current_index_record = None
-                self._generation += 1
-                self._last_engine = None
-                self._invalidate_cached_engines()
-                return DeleteResult(deleted_count=result.deleted_count)
-            self._record = self._store.load_record()
-            self._current_index_record = None
-            self._mark_serving_artifacts_stale()
-            return DeleteResult(deleted_count=result.deleted_count)
+            engine = self._cached_engine()
+        if engine is not None:
+            engine.remove_document(doc_id, wait=wait)
+        elif wait:
+            # Not loaded in this process: loading builds from the current documents.
+            self.compact()
+        return DeleteResult(deleted_count=result.deleted_count)
 
     def list_documents(self) -> list[Document]:
         with self._lock:
@@ -246,14 +250,12 @@ class AdaptiveStore:
             return self._store.fetch_all_documents().documents
 
     def clear(self) -> None:
+        """Delete every document and the compiled index; the database stays usable."""
         with self._lock:
             self._ensure_record()
+            self._detach_engine()
             self._store.reset(build_config=self._build_config(), suggest_config=self._suggest_config())
             self._record = self._store.load_record()
-            self._current_index_record = None
-            self._generation += 1
-            self._last_engine = None
-            self._invalidate_cached_engines()
 
     def delete(self) -> None:
         self.clear()
@@ -263,10 +265,17 @@ class AdaptiveStore:
             target_store_url,
             build_config=self._build_config(),
             suggest_config=self._suggest_config(),
-            background_rebuild=self._background_rebuild,
         )
         migrated.add_documents(self.list_documents())
         return migrated
+
+    def compact(self) -> None:
+        """Fold all recent changes into the compiled index now and persist it."""
+        engine = self._serving_engine()
+        if engine is not None:
+            engine.compact()
+
+    # ------------------------------------------------------------------ queries
 
     def suggest(
         self,
@@ -278,10 +287,7 @@ class AdaptiveStore:
         reranker: BaseReranker | None = None,
     ) -> list[str]:
         return self.with_suggest_config(suggest_config or self._suggest_config()).suggest(
-            text,
-            topk=topk,
-            max_words=max_words,
-            reranker=reranker,
+            text, topk=topk, max_words=max_words, reranker=reranker
         )
 
     def inspect(
@@ -292,25 +298,19 @@ class AdaptiveStore:
         max_words: int | None = None,
         suggest_config: SuggestConfig | None = None,
         reranker: BaseReranker | None = None,
-    ):
+    ) -> list[SuggestionDiagnostic]:
         return self.with_suggest_config(suggest_config or self._suggest_config()).inspect(
-            text,
-            topk=topk,
-            max_words=max_words,
-            reranker=reranker,
+            text, topk=topk, max_words=max_words, reranker=reranker
         )
 
-    def warm(
-        self,
-        sample_query: str = "a",
-        *,
-        topk: int = 1,
-        suggest_config: SuggestConfig | None = None,
-    ) -> None:
+    def warm(self, sample_query: str = "a", *, topk: int = 1, suggest_config: SuggestConfig | None = None) -> None:
+        """Load (or build) the serving index now so the first real query is fast."""
         self.with_suggest_config(suggest_config or self._suggest_config()).warm(sample_query, topk=topk)
 
     def with_suggest_config(self, suggest_config: SuggestConfig) -> AdaptiveAutocomplete:
         return AdaptiveAutocomplete(self, suggest_config=suggest_config)
+
+    # ------------------------------------------------------------------ internals
 
     def _ensure_record(self) -> StoreRecord:
         if self._record is not None:
@@ -324,169 +324,106 @@ class AdaptiveStore:
     def _suggest_config(self) -> SuggestConfig:
         return self._record.suggest_config if self._record is not None else SuggestConfig()
 
-    def _compiled_engine(self) -> Autocomplete | None:
+    def _cached_engine(self) -> Autocomplete | None:
+        with _ENGINE_CACHE_LOCK:
+            return _ENGINE_CACHE.get(self._store.cache_key())
+
+    def _serving_engine(self) -> Autocomplete | None:
+        engine = self._cached_engine()
+        if engine is not None:
+            return engine
         with self._lock:
-            if self._background_rebuild:
-                if self._rebuild_error is not None:
-                    # A background rebuild failed: rebuild synchronously below so the
-                    # error reaches the caller instead of being retried on every query.
-                    self._rebuild_error = None
-                elif (
-                    self._record is not None
-                    and self._current_index_record is None
-                    and self._last_engine is not None
-                ):
-                    self._start_background_rebuild_locked()
-                    return self._last_engine
-            engine = self._compiled_engine_unlocked()
+            engine = self._cached_engine()
             if engine is not None:
-                self._last_engine = engine
+                return engine
+            if self._record is None:
+                return None
+            engine = self._load_engine_locked()
+            with _ENGINE_CACHE_LOCK:
+                _ENGINE_CACHE.put(self._store.cache_key(), engine)
             return engine
 
-    def _start_background_rebuild_locked(self) -> None:
-        if self._rebuild_thread is not None:
-            return
-        thread = threading.Thread(
-            target=self._background_rebuild_worker,
-            name="query-autocomplete-rebuild",
-            daemon=True,
-        )
-        self._rebuild_thread = thread
-        thread.start()
-
-    def _background_rebuild_worker(self) -> None:
+    def _load_engine_locked(self) -> Autocomplete:
+        rows = self._store.fetch_documents_with_seq()
+        compiled = None
+        current = None
         try:
-            while True:
-                with self._lock:
-                    if self._record is None or self._current_index_record is not None:
-                        return
-                    generation = self._generation
-                    record = self._record
-                documents = self._store.fetch_all_documents().documents
-                if not documents:
-                    return
-                # Compile without holding the lock so queries keep being served.
-                t0 = time.perf_counter()
-                compiled, _prefix_index, build_stats = compile_index(
-                    documents,
-                    build_config=record.build_config,
-                    suggest_config=record.suggest_config,
-                )
-                compile_ms = int((time.perf_counter() - t0) * 1000)
-                with self._lock:
-                    if generation != self._generation:
-                        continue  # documents changed while compiling; start over
-                    self._current_index_record = self._publish_compiled_index_locked(
-                        compiled, build_stats=build_stats, compile_ms=compile_ms
-                    )
-                    engine = self._compiled_engine_unlocked()
-                    if engine is not None:
-                        self._last_engine = engine
-                    return
-        except BaseException as exc:  # noqa: BLE001 - surfaced on the next query
-            with self._lock:
-                self._rebuild_error = exc
-        finally:
-            with self._lock:
-                self._rebuild_thread = None
-
-    def _compiled_engine_unlocked(self) -> Autocomplete | None:
-        if self._record is None:
-            return None
-        if self._current_index_record is None:
-            try:
-                current_index = self._store.load_current_index_record()
-            except IncompatibleIndexError:
-                # The stored compiled index is only a cache of the documents; one written by
-                # an incompatible version is discarded and rebuilt from them.
-                self._store.clear_current_index()
-                current_index = None
-            if current_index is None:
-                current_index = self._rebuild_if_documents_exist()
-                if current_index is None:
-                    return None
-            self._current_index_record = current_index
-        current_index = self._current_index_record
-        cache_key = (
-            self._store.cache_key(),
-            current_index.compiled_index_id,
-        )
-        with _ENGINE_CACHE_LOCK:
-            cached_engine = _ENGINE_CACHE.get(cache_key)
-        if cached_engine is None:
-            compiled = self._store.load_compiled_index_binary(current_index.compiled_index_id)
-            cached_engine = Autocomplete._from_compiled(
-                compiled,
-                build_config=current_index.build_config,
-                suggest_config=current_index.suggest_config,
-            )
-            with _ENGINE_CACHE_LOCK:
-                _ENGINE_CACHE.put(cache_key, cached_engine)
-        return cached_engine
-
-    def _rebuild_if_documents_exist(self):
-        if self._record is None:
-            return None
-        all_docs = self._store.fetch_all_documents()
-        if not all_docs.documents:
+            current = self._store.load_current_index_record()
+            if current is not None:
+                compiled = self._store.load_compiled_index_binary(current.compiled_index_id)
+        except IncompatibleIndexError:
+            # Written by an incompatible version: it is only a cache of the documents,
+            # so drop it and rebuild from them.
             self._store.clear_current_index()
-            self._record = self._store.load_record()
-            self._invalidate_cached_engines()
-            return None
-        t0 = time.perf_counter()
-        compiled, _prefix_index, build_stats = compile_index(
-            all_docs.documents,
-            build_config=self._record.build_config,
-            suggest_config=self._record.suggest_config,
-        )
-        compile_ms = int((time.perf_counter() - t0) * 1000)
-        return self._publish_compiled_index_locked(compiled, build_stats=build_stats, compile_ms=compile_ms)
+            compiled = None
+        base_documents = [document for _seq, document in rows]
+        extra_documents: list[Document] = []
+        dirty = False
+        if compiled is not None and current is not None:
+            info = dict(current.manifest.get("store") or {})
+            max_seq = int(info.get("max_doc_seq", -1))
+            base_documents = [document for seq, document in rows if seq <= max_seq]
+            extra_documents = [document for seq, document in rows if seq > max_seq]
+            # Fewer documents than the index was built from means some were deleted
+            # after it was compiled; their content must be compacted away.
+            dirty = len(base_documents) != int(info.get("doc_count", len(base_documents)))
+        holder: dict[str, Autocomplete] = {}
 
-    def _publish_compiled_index_locked(self, compiled, *, build_stats, compile_ms: int) -> CompiledIndexRecord:
-        record = self._store.replace_current_index(self._record, compiled=compiled)
-        self._record = self._store.load_record()
-        self._invalidate_cached_engines(compiled_index_id=record.compiled_index_id)
+        def on_new_base(segment: Segment, documents: list[Document]) -> None:
+            self._persist_base(holder.get("engine"), segment, documents)
 
-        engine = Autocomplete._from_compiled(
+        record = self._record
+        assert record is not None
+        engine = Autocomplete._from_segments(
             compiled,
-            build_config=record.build_config,
-            suggest_config=record.suggest_config,
+            prefix_index=None,
+            base_documents=base_documents,
+            extra_documents=extra_documents,
+            build_config=current.build_config if current is not None and compiled is not None else record.build_config,
+            suggest_config=current.suggest_config if current is not None and compiled is not None else record.suggest_config,
+            base_is_dirty=dirty,
+            on_new_base=on_new_base,
         )
-        t1 = time.perf_counter()
-        engine.suggest("a", topk=3)
-        sample_suggest_ms = int((time.perf_counter() - t1) * 1000)
-        # Serve this freshly built engine directly instead of re-reading the blobs we just wrote.
-        with _ENGINE_CACHE_LOCK:
-            _ENGINE_CACHE.put((self._store.cache_key(), record.compiled_index_id), engine)
+        holder["engine"] = engine
+        return engine
 
+    def _persist_base(self, engine: Autocomplete | None, segment: Segment, documents: list[Document]) -> None:
+        # Runs while the engine holds its own lock (possibly on a background thread), so
+        # it must not take the store lock: an add holds the store lock while it waits for
+        # the engine lock. It only touches the database, whose calls are self-contained.
+        if engine is not None:
+            with _ENGINE_CACHE_LOCK:
+                current = _ENGINE_CACHE.get(self._store.cache_key())
+            if current is not None and current is not engine:
+                return  # superseded (store cleared or reloaded); never persist stale state
+        record = self._store.load_record()
+        seqs = {document.doc_id: seq for seq, document in self._store.fetch_documents_with_seq()}
+        included = [seqs[document.doc_id] for document in documents if document.doc_id in seqs]
+        store_info = {"max_doc_seq": max(included, default=-1), "doc_count": len(included)}
+        self._store.replace_current_index(record, compiled=segment.compiled, store_info=store_info)
+        metadata = dict(segment.compiled.metadata.get("metadata") or {})
         self._store.insert_build_history(
-            doc_count=build_stats.doc_count,
-            segment_count_pre_prune=build_stats.segment_count_pre_prune,
-            token_pos_pre_prune=build_stats.token_pos_pre_prune,
-            segment_count_post_prune=build_stats.segment_count_post_prune,
-            token_pos_post_prune=build_stats.token_pos_post_prune,
-            vocab_size=build_stats.vocab_size,
-            pruned_type_count=build_stats.pruned_type_count,
-            phrase_count=build_stats.phrase_count,
-            compile_ms=compile_ms,
-            sample_suggest_ms=sample_suggest_ms,
+            doc_count=len(documents),
+            segment_count_pre_prune=0,
+            token_pos_pre_prune=segment.word_count,
+            segment_count_post_prune=0,
+            token_pos_post_prune=segment.word_count,
+            vocab_size=int(metadata.get("vocab_size", len(segment.compiled.vocab_entries))),
+            pruned_type_count=0,
+            phrase_count=int(metadata.get("phrase_count", len(segment.compiled.phrase_entries))),
+            compile_ms=segment.compile_ms,
+            sample_suggest_ms=0,
         )
-        return record
 
-    def _mark_serving_artifacts_stale(self) -> None:
-        if self._record is not None:
-            self._store.clear_current_index()
-            self._record = self._store.load_record()
-        self._current_index_record = None
-        self._generation += 1
-        self._invalidate_cached_engines()
-
-    def _invalidate_cached_engines(self, *, compiled_index_id: int | None = None) -> None:
+    def _detach_engine(self) -> None:
         with _ENGINE_CACHE_LOCK:
-            _ENGINE_CACHE.invalidate(
-                lambda key: key[0] == self._store.cache_key()
-                and (compiled_index_id is None or key[1] != compiled_index_id)
-            )
+            engine = _ENGINE_CACHE.pop(self._store.cache_key())
+        if engine is not None:
+            engine._auto_compact = False
+            engine._on_new_base = None
+            # Wait for a compaction that may be finishing right now.
+            with engine._compaction_mutex:
+                pass
 
     @staticmethod
     def _prepare_document(document: Document) -> Document:
@@ -510,16 +447,10 @@ class AdaptiveAutocomplete:
         max_words: int | None = None,
         reranker: BaseReranker | None = None,
     ) -> list[str]:
-        engine = self._store._compiled_engine()
+        engine = self._store._serving_engine()
         if engine is None:
             return []
-        return engine.suggest(
-            text,
-            topk=topk,
-            max_words=max_words,
-            suggest_config=self._suggest_config,
-            reranker=reranker,
-        )
+        return engine.suggest(text, topk=topk, max_words=max_words, suggest_config=self._suggest_config, reranker=reranker)
 
     def inspect(
         self,
@@ -528,20 +459,14 @@ class AdaptiveAutocomplete:
         topk: int | None = None,
         max_words: int | None = None,
         reranker: BaseReranker | None = None,
-    ):
-        engine = self._store._compiled_engine()
+    ) -> list[SuggestionDiagnostic]:
+        engine = self._store._serving_engine()
         if engine is None:
             return []
-        return engine.inspect(
-            text,
-            topk=topk,
-            max_words=max_words,
-            suggest_config=self._suggest_config,
-            reranker=reranker,
-        )
+        return engine.inspect(text, topk=topk, max_words=max_words, suggest_config=self._suggest_config, reranker=reranker)
 
     def warm(self, sample_query: str = "a", *, topk: int = 1) -> None:
-        engine = self._store._compiled_engine()
+        engine = self._store._serving_engine()
         if engine is not None:
             engine.warm(sample_query, topk=topk)
 

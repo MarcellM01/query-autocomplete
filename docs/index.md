@@ -66,7 +66,7 @@ store = AdaptiveStore.open("sqlite:///adaptive.sqlite3")
 store.warm()
 ```
 
-`AdaptiveStore.warm()` loads the current compiled serving index if one exists, or rebuilds it from stored documents if needed. If the store has no documents yet, it is a no-op.
+`AdaptiveStore.warm()` loads the persisted base index and compiles only documents added after it (or builds from all stored documents if there is no usable base). If the store has no documents yet, it is a no-op.
 
 ## Quick Start
 
@@ -201,9 +201,7 @@ store.add_documents([
 print(store.suggest("how to bui", topk=5))
 ```
 
-Each adaptive SQLite database owns one document collection. Adding documents invalidates the serving cache, which is rebuilt when needed.
-
-By default the first query after a change waits for that rebuild. Pass `background_rebuild=True` to `AdaptiveStore.open(...)` to keep answering from the previous index while the new one compiles on a background thread; suggestions may briefly miss the newest changes.
+Each adaptive SQLite database owns one document collection. Added documents are searchable as soon as `add_documents` returns: the index is a large base plus a small live segment, and only the live segment is recompiled. A background compaction folds it into a new base and persists it. `remove_document(doc_id)` takes effect immediately for recent documents and after compaction for older ones; pass `wait=True` to block until it is gone. `Autocomplete` supports the same `add_documents` / `remove_document` / `compact` methods.
 
 Supported store paths:
 
