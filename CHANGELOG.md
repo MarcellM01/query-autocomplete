@@ -33,6 +33,10 @@ compiled index from the stored documents automatically.
   base. `remove_document(doc_id, wait=False)` is eventually consistent for old content,
   `wait=True` blocks until it is gone. `compact()` and `segment_count` are new, and
   `BuildConfig` gains `live_segment_max_words` and `max_frozen_segments`.
+- **Collections and aliases.** `Collections("./search")` keeps named saved indexes in one
+  directory, with aliases switched atomically by `set_alias(alias, collection)`. The
+  target is loaded and warmed before the switch, queries never block on it, and other
+  processes pick it up within `refresh_interval` seconds.
 - Reopening an `AdaptiveStore` reuses its persisted base and compiles only newer documents.
 - Loaded indexes can keep growing and can be imported into an `AdaptiveStore`.
 - `":memory:"` and `sqlite:///:memory:` stores now work.

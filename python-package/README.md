@@ -153,6 +153,21 @@ print(index.suggest("wireless m", topk=5))
 
 Use this path when you want the simplest serving setup: compile once, load many times.
 
+## Swap Versions With Aliases
+
+`Collections` keeps named saved indexes in one directory. Build a new version, point an alias at it, and roll back by pointing it back:
+
+```python
+from query_autocomplete import Collections
+
+catalog = Collections("./search")
+catalog.create("products-2026-12", ["wireless mechanical keyboard", "usb c docking station"])
+catalog.set_alias("products", "products-2026-12")   # loads and warms, then switches atomically
+print(catalog.suggest("products", "wireless m", topk=5))
+```
+
+Queries never wait for a switch, and other processes using the same directory pick it up within a second.
+
 ## Use SQLite When Documents Change
 
 If your document collection needs to be updated over time, use `AdaptiveStore`. It stores source documents and the current compiled serving index in SQLite.
@@ -204,6 +219,8 @@ def autocomplete(q: str):
 Use `Autocomplete.create(...)` when your documents are already in memory and you want the fastest way to start.
 
 Use `Autocomplete.save(...)` and `Autocomplete.load(...)` when you want a compiled serving artifact that can be loaded at app startup.
+
+Use `Collections` when you serve several indexes or want to switch between versions without downtime.
 
 Use `AdaptiveStore` when you want a SQLite-backed document collection that can add or remove documents and rebuild its serving index.
 

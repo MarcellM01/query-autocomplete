@@ -182,7 +182,36 @@ Artifact path behavior:
 - `index.save("artifacts/docs-v1")` writes to that explicit relative path
 - `Autocomplete.load("docs-v1")` loads from the managed artifact folder
 
-Artifacts are for serving. They do not act like a mutable document database.
+A loaded artifact can keep growing with `add_documents` and be saved again. For a document collection that lives in a database, use `AdaptiveStore`.
+
+## Collections And Aliases
+
+`Collections` keeps several saved indexes in one directory and lets you point aliases at them. Build a new version under a new name, switch the alias, and roll back by switching it again:
+
+```python
+from query_autocomplete import Collections
+
+catalog = Collections("./search")
+catalog.create("docs-2026-11", ["how to build a deck", "how to build a desk"])
+catalog.set_alias("docs", "docs-2026-11")
+catalog.suggest("docs", "how to bu")        # ['how to build a']
+
+catalog.create("docs-2026-12", ["how to build a deck", "how to bake sourdough bread"])
+catalog.set_alias("docs", "docs-2026-12")   # loads and warms the new index, then switches
+catalog.suggest("docs", "how to ba")        # ['how to bake']
+
+catalog.set_alias("docs", "docs-2026-11")   # roll back
+catalog.names()                             # ['docs-2026-11', 'docs-2026-12']
+catalog.aliases()                           # {'docs': 'docs-2026-11'}
+```
+
+- Queries through an alias never wait for a switch. The old index answers until the new one is loaded.
+- Each alias is a small file replaced with an atomic rename, so other processes using the same directory pick up a switch within `refresh_interval` seconds (1 by default). `catalog.refresh()` picks it up right away.
+- `catalog.get("docs")` returns the underlying `Autocomplete`. Documents you add to it are served immediately; `catalog.save("docs-2026-12", catalog.get("docs"), overwrite=True)` persists them.
+- Indexes that an alias points at stay in memory. Up to `max_loaded` others (4 by default) are kept too, least recently used first out.
+- `catalog.delete(name)` refuses while an alias still points at the collection.
+
+Layout on disk: `search/collections/<name>/` holds a normal saved index (it also loads with `Autocomplete.load`), and `search/aliases/<alias>` names the collection the alias points at.
 
 ## SQLite Adaptive Stores
 
@@ -466,6 +495,7 @@ from query_autocomplete import (
     Autocomplete,
     BaseReranker,
     BuildConfig,
+    Collections,
     DeleteResult,
     Document,
     ExpansionStep,
@@ -483,6 +513,7 @@ Main objects:
 
 - `Autocomplete`: in-memory autocomplete engine
 - `AdaptiveStore`: SQLite-backed mutable document store
+- `Collections`: directory of named saved indexes with atomically switchable aliases
 - `AdaptiveAutocomplete`: serving handle returned by `store.with_suggest_config(...)`
 - `Document`: source text plus optional `doc_id` and `metadata`
 - `BuildConfig`: build-time indexing and phrase-mining settings

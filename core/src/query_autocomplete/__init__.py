@@ -1,4 +1,5 @@
 from query_autocomplete.adaptive import AdaptiveAutocomplete, AdaptiveStore, DeleteResult, IngestResult
+from query_autocomplete.catalog import Collections
 from query_autocomplete.config import BuildConfig, QualityProfile, SuggestConfig, apply_quality_profile
 from query_autocomplete.engine import Autocomplete
 from query_autocomplete.models import Document, ExpansionStep, ScoreBreakdown, SuggestionDiagnostic
@@ -10,6 +11,7 @@ __all__ = [
     "Autocomplete",
     "BaseReranker",
     "BuildConfig",
+    "Collections",
     "DeleteResult",
     "Document",
     "ExpansionStep",
