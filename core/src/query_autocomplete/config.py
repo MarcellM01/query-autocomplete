@@ -185,6 +185,43 @@ class SuggestConfig:
             raise ValueError("SuggestConfig.fuzzy_prefix must be True, False, or 'auto'.")
 
 
+@dataclass(frozen=True)
+class LearningConfig:
+    """How a :class:`~query_autocomplete.QueryLearner` learns from what users search.
+
+    ``min_count``: a learned query is suggested only after it was recorded this often
+    (after decay), so one-off and personal queries are never shown to others.
+    ``half_life_days``: recorded counts halve over this period (``None``: never decay).
+    ``boost``: extra score per ``log1p(count)``; scores are log-probabilities, so a boost
+    of 1.0 multiplies a suggestion's probability by e for every e-fold increase in uses.
+    ``promote_after``: once recorded this often a query is added to the index as a
+    document, so its words and phrases feed the language model (``None``: never).
+    ``max_queries`` / ``max_promoted``: memory and growth bounds.
+    ``max_query_words`` / ``max_query_chars``: longer queries are ignored.
+    """
+
+    min_count: float = 2.0
+    half_life_days: float | None = 30.0
+    boost: float = 1.0
+    promote_after: float | None = 5.0
+    max_queries: int = 100_000
+    max_promoted: int = 10_000
+    max_query_words: int = 12
+    max_query_chars: int = 200
+
+    def __post_init__(self) -> None:
+        name = "LearningConfig"
+        _require_number(name, "min_count", self.min_count, minimum=0.0)
+        _require_number(name, "boost", self.boost, minimum=0.0)
+        if self.half_life_days is not None:
+            _require_number(name, "half_life_days", self.half_life_days, minimum=1e-9)
+        if self.promote_after is not None:
+            _require_number(name, "promote_after", self.promote_after, minimum=0.0)
+        for field_name in ("max_queries", "max_query_words", "max_query_chars"):
+            _require_int(name, field_name, getattr(self, field_name), minimum=1)
+        _require_int(name, "max_promoted", self.max_promoted, minimum=0)
+
+
 def _require_int(config_name: str, field_name: str, value: object, *, minimum: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{config_name}.{field_name} must be an int, got {value!r}.")

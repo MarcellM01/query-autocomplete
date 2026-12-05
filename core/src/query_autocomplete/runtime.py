@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 
 from query_autocomplete.config import BuildConfig, SuggestConfig
 from query_autocomplete.generation.beam import beam_generate
@@ -131,7 +132,7 @@ class RuntimeIndex:
             )
         )
         if suggest_config.collapse_prefix_ladders:
-            suggestions = self._collapse_prefix_ladders(suggestions, suggest_config=suggest_config)
+            suggestions = self._collapse_prefix_ladders(suggestions, suggest_config=suggest_config, limit=max(1, topk))
         return suggestions[: max(1, topk)]
 
     def _suggest_partial(
@@ -441,15 +442,21 @@ class RuntimeIndex:
         diagnostics: list[SuggestionDiagnostic],
         *,
         suggest_config: SuggestConfig,
+        limit: int | None = None,
     ) -> list[SuggestionDiagnostic]:
-        """Drop suggestions that are just shorter/longer versions of a kept one."""
-        return self._collapse_prefix_ladders(diagnostics, suggest_config=suggest_config)
+        """Drop suggestions that are just shorter/longer versions of a kept one.
+
+        ``limit`` lets the "best" strategy stop once that many suggestions are kept; the
+        first ``limit`` results are the same either way.
+        """
+        return self._collapse_prefix_ladders(diagnostics, suggest_config=suggest_config, limit=limit)
 
     def _collapse_prefix_ladders(
         self,
         diagnostics: list[SuggestionDiagnostic],
         *,
         suggest_config: SuggestConfig,
+        limit: int | None = None,
     ) -> list[SuggestionDiagnostic]:
         if suggest_config.collapse_prefix_ladder_strategy != "best":
             diagnostics = sorted(
@@ -462,14 +469,30 @@ class RuntimeIndex:
                     item.text,
                 ),
             )
+        else:
+            # Only valid when kept items come out in final (score) order.
+            diagnostics = sorted(diagnostics, key=lambda item: (-item.score, item.text))
+        stop_at = limit if limit is not None and suggest_config.collapse_prefix_ladder_strategy == "best" else None
+        normalization = self._build_config.normalization
         kept: list[SuggestionDiagnostic] = []
-        kept_tokens: list[tuple[str, ...]] = []
+        # Two suggestions form a ladder when one is a proper word-prefix of the other.
+        # Track every kept suggestion and every proper prefix of one, so each check is a
+        # few set lookups instead of a comparison with everything kept so far.
+        kept_full: set[tuple[str, ...]] = set()
+        kept_proper_prefixes: set[tuple[str, ...]] = set()
         for item in diagnostics:
-            tokens = tuple(tokenize_text(item.text, config=self._build_config.normalization))
-            if any(_is_prefix_ladder(tokens, existing) for existing in kept_tokens):
+            tokens = tuple(tokenize_text(item.text, config=normalization))
+            if tokens and (
+                tokens in kept_proper_prefixes
+                or any(tokens[:width] in kept_full for width in range(1, len(tokens)))
+            ):
                 continue
             kept.append(item)
-            kept_tokens.append(tokens)
+            if tokens:
+                kept_full.add(tokens)
+                kept_proper_prefixes.update(tokens[:width] for width in range(1, len(tokens)))
+            if stop_at is not None and len(kept) >= stop_at:
+                break
         return sorted(kept, key=lambda item: (-item.score, item.text))
 
     @staticmethod
@@ -499,13 +522,7 @@ def _diversity_group_key(suggestion: str) -> str:
     return " ".join(_normalize_for_redundancy(token) for token in suggestion.split() if token)
 
 
-def _is_prefix_ladder(candidate: tuple[str, ...], existing: tuple[str, ...]) -> bool:
-    if not candidate or not existing or candidate == existing:
-        return False
-    shorter = min(len(candidate), len(existing))
-    return candidate[:shorter] == existing[:shorter]
-
-
+@functools.lru_cache(maxsize=65_536)
 def _token_noise_penalty(token: str) -> float:
     normalized = token.lower()
     penalty = 0.0

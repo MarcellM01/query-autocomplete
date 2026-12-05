@@ -137,7 +137,7 @@ class ServingView:
                     best[item.text] = item
         ranked = sorted(best.values(), key=lambda item: (-item.score, item.text))
         if suggest_config.collapse_prefix_ladders:
-            ranked = self.runtimes[0].collapse_prefix_ladders(ranked, suggest_config=suggest_config)
+            ranked = self.runtimes[0].collapse_prefix_ladders(ranked, suggest_config=suggest_config, limit=topk)
         return ranked[:topk]
 
 

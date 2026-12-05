@@ -326,6 +326,17 @@ class Autocomplete:
 
     # ------------------------------------------------------------------ internals
 
+    def _collapse_prefix_ladders(
+        self, items: list[SuggestionDiagnostic], *, suggest_config: SuggestConfig
+    ) -> list[SuggestionDiagnostic]:
+        runtimes = self._view.runtimes
+        return runtimes[0].collapse_prefix_ladders(items, suggest_config=suggest_config) if runtimes else items
+
+    def _score_text(self, text: str) -> float:
+        """Language-model log-probability of ``text`` under the whole index."""
+        runtimes = self._view.runtimes
+        return runtimes[0].scorer.score(text) if runtimes else 0.0
+
     def _build(
         self,
         max_generated_words: int | None = None,

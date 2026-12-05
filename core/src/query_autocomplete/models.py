@@ -76,6 +76,7 @@ class ScoreBreakdown:
     context_support_ratio: float
     context_support_penalty: float
     length_adjustment: float
+    learned_boost: float = 0.0
 
 
 @dataclass(frozen=True)

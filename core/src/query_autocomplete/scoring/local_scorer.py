@@ -195,6 +195,16 @@ class OverlayNgramScorer:
         return count / self._unique_bigram_count
 
     def _bigram_probability(self, prev: str, token: str) -> float:
+        base = self._base
+        if prev not in self._overlay._u:
+            # Fast path: the overlay has no counts for ``prev`` (the common case, as the
+            # overlay is small), so every count except the continuation is the base's.
+            prev_count = base._u.get(prev, 0)
+            if prev_count <= 0:
+                return self._continuation_probability(token)
+            discounted = max(base._b.get((prev, token), 0) - self._discount, 0.0) / prev_count
+            lambda_weight = (self._discount * base._unique_followers.get(prev, 0)) / prev_count
+            return discounted + (lambda_weight * self._continuation_probability(token))
         prev_count = self._unigram_count(prev)
         if prev_count <= 0:
             return self._continuation_probability(token)

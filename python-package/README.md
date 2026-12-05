@@ -168,6 +168,18 @@ print(catalog.suggest("products", "wireless m", topk=5))
 
 Queries never wait for a switch, and other processes using the same directory pick it up within a second.
 
+## Learn From What Users Search
+
+```python
+from query_autocomplete import QueryLearner
+
+learner = QueryLearner(index)
+learner.record("wireless mouse for gaming")   # when a user submits or picks a query
+print(learner.suggest("wireless m", topk=5))  # learned queries blended in after 2 uses
+```
+
+Popular queries are boosted, promoted into the index after a few uses, and fade with a half-life. Use one learner per tenant with `LearningConfig(promote_after=None)` to keep tenants apart.
+
 ## Use SQLite When Documents Change
 
 If your document collection needs to be updated over time, use `AdaptiveStore`. It stores source documents and the current compiled serving index in SQLite.

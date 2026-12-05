@@ -433,6 +433,39 @@ catalog.aliases()                           # {'docs': 'docs-2026-11'}
 
 Layout on disk: `search/collections/<name>/` holds a normal saved index (it also loads with `Autocomplete.load`), and `search/aliases/<alias>` names the collection the alias points at.
 
+## Learning From Searches
+
+`QueryLearner` learns from what your users actually search. Put it in front of an index (or an `AdaptiveStore`), record the queries people submit or the suggestions they pick, and serve suggestions through it:
+
+```python
+from query_autocomplete import Autocomplete, QueryLearner
+
+index = Autocomplete.create(["how to build a deck", "how to build a desk", "how to bake bread"])
+learner = QueryLearner(index)
+
+learner.suggest("how to b")                  # ['how to build', 'how to bake', 'how to bread']
+learner.record("how to build a treehouse")   # call when a user submits or picks a query
+learner.record("how to build a treehouse")
+learner.suggest("how to b")                  # ['how to build a treehouse', 'how to bake', 'how to bread']
+```
+
+What happens to a recorded query:
+
+- **Suggested** for matching prefixes once it was recorded `min_count` times (2 by default), so one-off and personal searches are never shown to anyone.
+- **Boosted** when the index suggests it on its own, by `boost * log1p(count)`.
+- **Promoted** into the index as a document after `promote_after` uses (5 by default), in the background. Its words and word pairs then feed the language model, so they help other completions too. Promoted documents get a `learned:` doc_id.
+- **Decayed**: counts halve every `half_life_days` (30 by default), so trends fade on their own.
+
+All of it is set through `LearningConfig`, which also caps memory (`max_queries`), index growth (`max_promoted`) and query length (`max_query_words`, `max_query_chars`). `record` takes about 8 µs and never compiles anything; `suggest` through a learner adds well under a millisecond.
+
+```python
+learner.top(10)                                     # most used queries with their counts
+learner.forget("how to build a treehouse", wait=True)   # also removes it from the index
+learner.save("learned.json")                        # QueryLearner.load("learned.json", index)
+```
+
+**Several tenants on one index:** create one learner per tenant with `LearningConfig(promote_after=None)`. Each tenant then sees only its own learned queries, and nothing is added to the shared index.
+
 ## Database Model
 
 When your document collection needs to change over time, move to `AdaptiveStore`.

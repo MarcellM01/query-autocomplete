@@ -37,6 +37,16 @@ compiled index from the stored documents automatically.
   directory, with aliases switched atomically by `set_alias(alias, collection)`. The
   target is loaded and warmed before the switch, queries never block on it, and other
   processes pick it up within `refresh_interval` seconds.
+- **Learning from searches.** `QueryLearner(index)` records submitted or picked queries
+  (`record`) and blends them into suggestions: learned queries are suggested after
+  `min_count` uses, boosted when the index suggests them, promoted into the index after
+  `promote_after` uses, and decay with a half-life. Configured by `LearningConfig`;
+  includes `top`, `forget(wait=True)`, `save` / `load`. `ScoreBreakdown` gains
+  `learned_boost`.
+- **Faster queries.** Collapsing prefix ladders now stops once `topk` suggestions are
+  kept and checks ladders with set lookups; per-word noise penalties are cached and the
+  overlay scorer skips the overlay for words it lacks. Same results, about 30% lower
+  median and 40% lower p95 latency on a 174k-word corpus.
 - Reopening an `AdaptiveStore` reuses its persisted base and compiles only newer documents.
 - Loaded indexes can keep growing and can be imported into an `AdaptiveStore`.
 - `":memory:"` and `sqlite:///:memory:` stores now work.
