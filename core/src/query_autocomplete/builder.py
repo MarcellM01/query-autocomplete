@@ -190,7 +190,9 @@ def compile_index(
         vocab,
         config=config,
     )
-    scorer_payload = LocalNgramScorer.from_lines(token_lines).to_payload()
+    scorer_payload = LocalNgramScorer.from_lines(
+        token_lines, trigram_min_count=config.trigram_min_count
+    ).to_payload()
     score_table = ScoreTable()
     vocab_strings, vocab_entries = _build_vocab_files(vocab, unigram_counts, doc_freq, phrase_entries, config=config)
     continuation_entropy = _token_continuation_entropy(id_lines, len(vocab))

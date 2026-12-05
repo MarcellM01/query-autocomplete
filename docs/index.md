@@ -449,6 +449,7 @@ Fields:
 - `vocab_prune_min_segment_freq`: minimum segment frequency when pruning
 - `vocab_prune_rescue_unigram`: keep words that are frequent enough even if segment frequency is low
 - `vocab_prune_line_count_to_apply_df`: segment-count threshold before segment-frequency pruning applies
+- `trigram_min_count`: word triples seen at least this often are stored for rescoring (`0` stores none)
 
 ### `SuggestConfig`
 
@@ -473,6 +474,7 @@ suggest_config = SuggestConfig(
     normalize_phrase_scores_by_length=False,
     fuzzy_prefix="auto",
     max_edit_distance=2,
+    trigram_weight=1.0,
 )
 ```
 
@@ -495,6 +497,7 @@ Fields:
 - `normalize_phrase_scores_by_length`: normalize phrase scores by phrase length
 - `fuzzy_prefix`: `auto`, `True`, or `False`
 - `max_edit_distance`: maximum fuzzy prefix edit distance
+- `trigram_weight`: weight of the two-word-context rescoring of the final candidates (`0` turns it off)
 
 ### `NormalizationConfig`
 

@@ -98,6 +98,9 @@ class BuildConfig:
     # Frozen segments wait for a background compaction to fold them into the base. If more
     # than this many pile up (compaction cannot keep up), they are merged with each other.
     max_frozen_segments: int = 4
+    # Word triples seen at least this often are stored and used to rescore the final
+    # candidates with two words of context (the main model sees one). 0 stores none.
+    trigram_min_count: int = 2
     normalization: NormalizationConfig = field(default_factory=NormalizationConfig)
 
     def __post_init__(self) -> None:
@@ -117,6 +120,7 @@ class BuildConfig:
             _require_int(name, field_name, getattr(self, field_name), minimum=1)
         _require_int(name, "phrase_max_len", self.phrase_max_len, minimum=2)
         _require_int(name, "phrase_boundary_generic_min_count", self.phrase_boundary_generic_min_count, minimum=0)
+        _require_int(name, "trigram_min_count", self.trigram_min_count, minimum=0)
         for field_name in (
             "vocab_prune_min_unigram_count",
             "vocab_prune_min_segment_freq",
@@ -161,6 +165,8 @@ class SuggestConfig:
     normalize_phrase_scores_by_length: bool = False
     fuzzy_prefix: bool | Literal["auto"] = "auto"
     max_edit_distance: int = 2
+    # Weight of the three-word rescoring of the final candidates (0 turns it off).
+    trigram_weight: float = 1.0
 
     def __post_init__(self) -> None:
         name = "SuggestConfig"
@@ -170,7 +176,7 @@ class SuggestConfig:
             _require_int(name, field_name, getattr(self, field_name), minimum=0)
         for field_name in ("default_length_bias", "min_context_support_ratio"):
             _require_number(name, field_name, getattr(self, field_name), minimum=0.0, maximum=1.0)
-        for field_name in ("prior_weight", "noise_penalty_weight", "context_support_penalty_weight"):
+        for field_name in ("prior_weight", "noise_penalty_weight", "context_support_penalty_weight", "trigram_weight"):
             _require_number(name, field_name, getattr(self, field_name), minimum=0.0)
         for field_name in ("suppress_redundant_continuations", "collapse_prefix_ladders", "normalize_phrase_scores_by_length"):
             if not isinstance(getattr(self, field_name), bool):

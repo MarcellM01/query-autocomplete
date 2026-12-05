@@ -13,19 +13,22 @@ segments are directly comparable and can be merged into a single ranking.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 from query_autocomplete.builder import compile_index
 from query_autocomplete.config import BuildConfig, SuggestConfig
 from query_autocomplete.indexing.prefix_index import PrefixIndex
 from query_autocomplete.models import BinaryIndexData, Document, SuggestionDiagnostic
+from query_autocomplete.preprocessing.preprocess import tokenize_text
 from query_autocomplete.runtime import RuntimeIndex
 from query_autocomplete.scoring.local_scorer import LocalNgramScorer, OverlayNgramScorer
 
 # Candidates requested from each segment before merging, relative to topk. A segment's
 # own top-k can miss items that win once all segments are ranked together.
 _MERGE_OVERFETCH = 4
+# How many top candidates the three-word rescoring considers (tuned on benchmarks/quality.py).
+_RESCORE_POOL = 20
 
 
 @dataclass(frozen=True)
@@ -122,23 +125,57 @@ class ServingView:
     ) -> list[SuggestionDiagnostic]:
         if not self.runtimes:
             return []
+        primary = self.runtimes[0]
+        rescore = suggest_config.trigram_weight > 0 and primary.scorer.has_trigrams
         if len(self.runtimes) == 1:
-            return self.runtimes[0].inspect(
-                text, topk=topk, max_words=max_words, prefer_long=prefer_long, suggest_config=suggest_config
+            if not rescore:
+                return primary.inspect(
+                    text, topk=topk, max_words=max_words, prefer_long=prefer_long, suggest_config=suggest_config
+                )
+            ranked = primary.inspect(
+                text, topk=max(topk, _RESCORE_POOL), max_words=max_words, prefer_long=prefer_long, suggest_config=suggest_config
             )
-        fetch = max(topk * _MERGE_OVERFETCH, topk + 10)
-        best: dict[str, SuggestionDiagnostic] = {}
-        for runtime in self.runtimes:
-            for item in runtime.inspect(
-                text, topk=fetch, max_words=max_words, prefer_long=prefer_long, suggest_config=suggest_config
-            ):
-                existing = best.get(item.text)
-                if existing is None or item.score > existing.score:
-                    best[item.text] = item
-        ranked = sorted(best.values(), key=lambda item: (-item.score, item.text))
+        else:
+            fetch = max(topk * _MERGE_OVERFETCH, topk + 10)
+            best: dict[str, SuggestionDiagnostic] = {}
+            for runtime in self.runtimes:
+                for item in runtime.inspect(
+                    text, topk=fetch, max_words=max_words, prefer_long=prefer_long, suggest_config=suggest_config
+                ):
+                    existing = best.get(item.text)
+                    if existing is None or item.score > existing.score:
+                        best[item.text] = item
+            ranked = sorted(best.values(), key=lambda item: (-item.score, item.text))
+        if rescore:
+            ranked = self._rescore_with_trigrams(text, ranked[: max(topk, _RESCORE_POOL)], suggest_config)
         if suggest_config.collapse_prefix_ladders:
-            ranked = self.runtimes[0].collapse_prefix_ladders(ranked, suggest_config=suggest_config, limit=topk)
+            ranked = primary.collapse_prefix_ladders(ranked, suggest_config=suggest_config, limit=topk)
         return ranked[:topk]
+
+    def _rescore_with_trigrams(
+        self, text: str, items: list[SuggestionDiagnostic], suggest_config: SuggestConfig
+    ) -> list[SuggestionDiagnostic]:
+        """Add ``trigram_weight`` x the two-word-context score of the words each item adds."""
+        primary = self.runtimes[0]
+        normalization = primary.build_config.normalization
+        typed = tokenize_text(text, config=normalization)
+        history = typed if text and text[-1].isspace() else typed[:-1]
+        scorer = primary.scorer
+        weight = suggest_config.trigram_weight
+        rescored: list[SuggestionDiagnostic] = []
+        for item in items:
+            added = tokenize_text(item.text, config=normalization)[len(history) :]
+            adjustment = weight * scorer.continuation_score(history, added) if added else 0.0
+            score = item.score + adjustment
+            rescored.append(
+                replace(
+                    item,
+                    score=score,
+                    breakdown=replace(item.breakdown, final_score=score, trigram_adjustment=adjustment),
+                )
+            )
+        rescored.sort(key=lambda item: (-item.score, item.text))
+        return rescored
 
 
 def make_view(base: Segment | None, extra: Sequence[Segment]) -> ServingView:

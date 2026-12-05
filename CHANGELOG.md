@@ -47,6 +47,13 @@ compiled index from the stored documents automatically.
   kept and checks ladders with set lookups; per-word noise penalties are cached and the
   overlay scorer skips the overlay for words it lacks. Same results, about 30% lower
   median and 40% lower p95 latency on a 174k-word corpus.
+- **Three-word rescoring.** The final top 20 candidates are rescored with two words of
+  context from word triples seen at least `BuildConfig.trigram_min_count` times
+  (default 2), weighted by `SuggestConfig.trigram_weight` (default 1.0). On held-out
+  WikiText (925k words) top-1 accuracy rises from 37.9% to 38.9% and MRR from 0.444 to
+  0.451, for about 2% more index size. `ScoreBreakdown` gains `trigram_adjustment`.
+- `benchmarks/quality.py` measures ranking quality on held-out text (top-1, MRR,
+  recall, the top-20 ceiling, latency), so ranking changes can be measured.
 - Reopening an `AdaptiveStore` reuses its persisted base and compiles only newer documents.
 - Loaded indexes can keep growing and can be imported into an `AdaptiveStore`.
 - `":memory:"` and `sqlite:///:memory:` stores now work.

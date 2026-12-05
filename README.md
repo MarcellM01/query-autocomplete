@@ -63,6 +63,12 @@ Corpus tiers target these approximate sizes:
 The useful takeaway: for local app autocomplete, you get fast suggestions from
 your own text without standing up search infrastructure.
 
+Ranking quality is measured separately by `benchmarks/quality.py`: it indexes 90% of
+the articles and simulates typing sentences from the other 10%. On 925k words of
+WikiText the word being typed is the top suggestion 38.9% of the time and in the top
+10 for 56.9% (partially typed words: 86%). On Python standard-library docstrings the
+top suggestion is right 71.2% of the time.
+
 The easiest way to understand it is:
 
 1. start with one text string in memory
@@ -663,6 +669,7 @@ build_config = BuildConfig(
     phrase_max_dominant_extension_ratio=0.95,
     phrase_boundary_generic_min_count=8,
     phrase_max_len=4,
+    trigram_min_count=2,
     normalization=NormalizationConfig(
         lowercase=True,
         unicode_nfkc=True,
@@ -689,6 +696,7 @@ suggest_config = SuggestConfig(
     normalize_phrase_scores_by_length=False,
     fuzzy_prefix="auto",
     max_edit_distance=2,
+    trigram_weight=1.0,
 )
 
 index = Autocomplete.create(
@@ -718,6 +726,8 @@ Most useful knobs:
   Defaults to `"auto"`: exact prefix lookup is tried first, then bounded fuzzy lookup recovers common one-edit typos on non-trivial fragments.
 - `SuggestConfig.max_edit_distance`
   Defaults to `2`; serving may use a lower effective distance for short fragments to avoid noisy autocomplete matches.
+- `SuggestConfig.trigram_weight` / `BuildConfig.trigram_min_count`
+  The language model that ranks candidates looks one word back. The final top 20 are rescored with two words of context, using word triples seen at least `trigram_min_count` times (2 by default). On held-out WikiText this lifts top-1 accuracy from 37.9% to 38.9%, for about 2% more index size. Set `trigram_weight=0` to turn it off per call, or `trigram_min_count=0` to store no triples.
 
 Phrase quality options are build-time settings. Changing them requires rebuilding the index or adaptive serving artifact.
 

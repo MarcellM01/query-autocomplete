@@ -57,6 +57,10 @@ class RuntimeIndex:
     def scorer(self) -> LocalNgramScorer | OverlayNgramScorer:
         return self._scorer
 
+    @property
+    def build_config(self) -> BuildConfig:
+        return self._build_config
+
     def suggest(
         self,
         text: str,
